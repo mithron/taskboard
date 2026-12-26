@@ -1,13 +1,16 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 
 	"github.com/creack/pty"
 	"github.com/go-chi/chi/v5"
@@ -34,9 +37,33 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) ListenAndServe(port int) error {
+	return s.ListenAndServeContext(context.Background(), port)
+}
+
+func (s *Server) ListenAndServeContext(ctx context.Context, port int) error {
 	addr := fmt.Sprintf(":%d", port)
-	fmt.Printf("Taskboard running at http://localhost:%d\n", port)
-	return http.ListenAndServe(addr, s.router)
+	httpServer := &http.Server{
+		Addr:    addr,
+		Handler: s.router,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("Taskboard running at http://localhost:%d\n", port)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return httpServer.Shutdown(shutdownCtx)
+	}
 }
 
 func (s *Server) setupRoutes(webFS fs.FS) {
@@ -89,6 +116,7 @@ func (s *Server) setupRoutes(webFS fs.FS) {
 			r.Delete("/{id}", s.deleteLabel)
 		})
 
+		r.Get("/health", s.handleHealth)
 		r.Get("/board", s.getBoard)
 		r.Get("/terminal/ws", s.handleTerminalWS)
 	})
@@ -446,6 +474,10 @@ func (s *Server) deleteLabel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) getBoard(w http.ResponseWriter, r *http.Request) {
