@@ -48,6 +48,9 @@ func OpenAt(dbPath string) (*sql.DB, error) {
 }
 
 func DefaultDBPath() (string, error) {
+	if envPath := os.Getenv("TASKBOARD_DB"); envPath != "" {
+		return envPath, nil
+	}
 	dataDir, err := os.UserConfigDir()
 	if err != nil {
 		home, err2 := os.UserHomeDir()

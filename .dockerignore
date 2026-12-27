@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+screenshots
+web/node_modules
+web/dist
+cmd/taskboard/web
+taskboard
+*.exe
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+.DS_Store
+Thumbs.db

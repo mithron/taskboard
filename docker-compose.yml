@@ -1,0 +1,20 @@
+services:
+  taskboard:
+    build: .
+    container_name: taskboard
+    ports:
+      - "${TASKBOARD_PORT:-3010}:3010"
+    environment:
+      - "TASKBOARD_DB=${TASKBOARD_DB:-/data/taskboard.db}"
+    volumes:
+      # Mount a directory (not a single .db file) so SQLite WAL files
+      # (taskboard.db, taskboard.db-wal, taskboard.db-shm) persist together.
+      # On SELinux-enabled hosts (e.g. Fedora/RHEL), append :z to the mount.
+      - "${TASKBOARD_DATA_DIR:-./data}:/data"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3010/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

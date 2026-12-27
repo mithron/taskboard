@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,7 +30,7 @@ func NewRootCmd(webFS fs.FS) *cobra.Command {
 		Use:   "taskboard",
 		Short: "Local project management with Kanban UI and MCP server",
 	}
-	root.PersistentFlags().StringVar(&dbPath, "db", "", "path to SQLite database file (default: OS config dir)")
+	root.PersistentFlags().StringVar(&dbPath, "db", "", "path to SQLite database file (default: TASKBOARD_DB env var or OS config dir)")
 
 	startCmd := &cobra.Command{
 		Use:   "start",
@@ -41,9 +43,12 @@ func NewRootCmd(webFS fs.FS) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("opening database: %w", err)
 			}
+			defer database.Close()
 			store := db.NewStore(database)
 			srv := server.New(store, webFS)
-			return srv.ListenAndServe(port)
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return srv.ListenAndServeContext(ctx, port)
 		},
 	}
 	startCmd.Flags().IntVarP(&port, "port", "p", 3010, "port to listen on")
@@ -93,6 +98,7 @@ func NewRootCmd(webFS fs.FS) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("opening database: %w", err)
 			}
+			defer database.Close()
 			store := db.NewStore(database)
 			srv := mcp.NewServer(store)
 			return srv.Run()

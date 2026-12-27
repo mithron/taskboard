@@ -41,6 +41,40 @@ make build
 
 Requires Go 1.24+ and Node.js 22+.
 
+### Docker / Podman
+
+Start Taskboard with Compose (stores SQLite database files in `./data` on the host):
+
+```bash
+docker compose up -d
+# or with Podman:
+podman compose up -d
+```
+
+To mount an existing database directory or change the host port:
+
+```bash
+TASKBOARD_DATA_DIR=/path/to/db-dir TASKBOARD_PORT=8080 docker compose up -d
+```
+
+> **Note:** Mount the directory containing the database (not just the single `.db` file) so SQLite WAL files (`taskboard.db`, `taskboard.db-wal`, `taskboard.db-shm`) persist together. On SELinux-enabled hosts (e.g. Fedora/RHEL), append `:z` to the volume mount (`./data:/data:z`).
+
+You can also build and run directly without Compose:
+
+```bash
+docker build -t taskboard .
+docker run -d --name taskboard -p 3010:3010 -v ./data:/data taskboard
+```
+
+Run CLI commands or the MCP server against the same mounted database:
+
+```bash
+docker exec taskboard taskboard ticket list
+docker run -i --rm -v ./data:/data taskboard mcp
+```
+
+(Substitute `podman` for `docker` if using Podman.)
+
 ## Usage
 
 ### Web UI
@@ -182,12 +216,14 @@ Migrations run automatically on first start.
 
 ### Custom Database Path
 
-Use `--db` to point any command at a different database file:
+Use `--db` or the `TASKBOARD_DB` environment variable to point any command at a different database file (`--db` takes precedence over `TASKBOARD_DB`):
 
 ```bash
 taskboard --db /path/to/other.db start
 taskboard --db /path/to/other.db mcp
 taskboard --db /path/to/other.db ticket list
+
+TASKBOARD_DB=/path/to/other.db taskboard start
 ```
 
 ### Clearing Data
