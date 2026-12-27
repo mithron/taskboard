@@ -288,7 +288,6 @@ export default function TicketPanel({
       setPriority(fresh.priority);
       setDueDate(fresh.dueDate ? fresh.dueDate.slice(0, 10) : "");
       setTeamId(fresh.teamId || "");
-      setDescMode(fresh.description ? "preview" : "write");
     }
   }, []);
 
