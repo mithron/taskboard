@@ -15,6 +15,7 @@ import {
 } from "@dnd-kit/core";
 import {
   Calendar,
+  Clock,
   AlertTriangle,
   ArrowUp,
   ArrowRight,
@@ -27,6 +28,11 @@ import {
 import { api, type Ticket, type Project, type Team, type BoardColumn } from "../api/client";
 import TicketPanel from "../components/TicketPanel";
 import CreateTicketModal from "../components/CreateTicketModal";
+import {
+  formatRelativeTime,
+  formatTimestamp,
+  isTimestampModified,
+} from "../utils/time";
 
 const STATUSES = ["todo", "in_progress", "done"];
 const STATUS_LABELS: Record<string, string> = {
@@ -144,6 +150,17 @@ function TicketCard({
         </div>
       )}
       <SubtaskProgress subtasks={ticket.subtasks} />
+      <div
+        className="pt-1.5 border-t border-slate-800/70 flex items-center gap-1.5 text-[11px] text-slate-500"
+        title={`Created: ${formatTimestamp(ticket.createdAt)}\nUpdated: ${formatTimestamp(ticket.updatedAt)}`}
+      >
+        <Clock className="w-3 h-3 shrink-0" />
+        <span>
+          {isTimestampModified(ticket.createdAt, ticket.updatedAt)
+            ? `Updated ${formatRelativeTime(ticket.updatedAt)}`
+            : `Created ${formatRelativeTime(ticket.createdAt)}`}
+        </span>
+      </div>
     </div>
   );
 }
@@ -332,7 +349,7 @@ export default function Board() {
 
     try {
       await api.tickets.move(active.id as string, targetStatus);
-    } catch {
+    } finally {
       loadBoard();
     }
   };
@@ -342,7 +359,8 @@ export default function Board() {
   };
 
   const handleUpdate = async (id: string, data: Partial<Ticket>) => {
-    await api.tickets.update(id, data);
+    const updated = await api.tickets.update(id, data);
+    setSelectedTicket(updated);
     loadBoard();
   };
 

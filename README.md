@@ -15,7 +15,7 @@ Single binary. SQLite-backed. No Docker, no external database, no runtime depend
 - **Kanban Board** — drag-and-drop ticket management across Todo, In Progress, and Done columns
 - **Projects** — organize work with customizable projects (icons, colors, prefixes)
 - **Teams** — assign tickets to teams
-- **Tickets** — priority levels, due dates, labels, subtasks, dependencies (blocked by)
+- **Tickets** — priority levels, due dates, labels, subtasks, dependencies (blocked by), change history & timestamps
 - **Embedded Terminal** — run AI coding agents (opencode, Claude Code) directly from the web UI
 - **CLI** — manage everything from the terminal
 - **MCP Server** — 22 tools for AI-native project management via Model Context Protocol
@@ -61,6 +61,7 @@ taskboard project list
 taskboard ticket create --project <ID> --title "Implement login" --priority high
 taskboard ticket list --project <ID> --status todo
 taskboard ticket move <ID> --status done
+taskboard ticket history <ID>
 
 taskboard team create "Backend"
 taskboard team list
@@ -122,7 +123,8 @@ Project → Ticket → Subtask
 | `delete_team`           | Delete a team                                    |
 | **Tickets**             |                                                  |
 | `list_tickets`          | List tickets with filters                        |
-| `get_ticket`            | Get ticket details with subtasks and labels      |
+| `get_ticket`            | Get ticket details with timestamps, subtasks, labels, and history |
+| `get_ticket_history`    | Get chronological change and move history for a ticket |
 | `create_ticket`         | Create a ticket (task) within a project          |
 | `update_ticket`         | Update ticket properties                         |
 | `move_ticket`           | Move ticket to different status column           |

@@ -7,11 +7,13 @@ import {
   ArrowRight,
   ArrowDown,
   Calendar,
+  Clock,
   Ticket as TicketIcon,
 } from "lucide-react";
 import { api, type Ticket, type Project, type Team } from "../api/client";
 import TicketPanel from "../components/TicketPanel";
 import CreateTicketModal from "../components/CreateTicketModal";
+import { formatRelativeTime, formatTimestamp } from "../utils/time";
 
 const STATUSES = ["todo", "in_progress", "done"];
 const PRIORITIES = ["urgent", "high", "medium", "low"];
@@ -109,7 +111,8 @@ export default function Tickets() {
   };
 
   const handleUpdate = async (id: string, data: Partial<Ticket>) => {
-    await api.tickets.update(id, data);
+    const updated = await api.tickets.update(id, data);
+    setSelectedTicket(updated);
     load();
   };
 
@@ -192,6 +195,8 @@ export default function Tickets() {
                 <th className="text-left px-6 py-3 font-medium">Status</th>
                 <th className="text-left px-6 py-3 font-medium">Priority</th>
                 <th className="text-left px-6 py-3 font-medium">Due</th>
+                <th className="text-left px-6 py-3 font-medium">Created</th>
+                <th className="text-left px-6 py-3 font-medium">Updated</th>
                 <th className="w-10" />
               </tr>
             </thead>
@@ -227,6 +232,21 @@ export default function Tickets() {
                     ) : (
                       <span className="text-xs text-slate-700">—</span>
                     )}
+                  </td>
+                  <td
+                    className="px-6 py-3 text-xs text-slate-500 whitespace-nowrap"
+                    title={formatTimestamp(ticket.createdAt)}
+                  >
+                    {formatRelativeTime(ticket.createdAt)}
+                  </td>
+                  <td
+                    className="px-6 py-3 whitespace-nowrap"
+                    title={formatTimestamp(ticket.updatedAt)}
+                  >
+                    <span className="inline-flex items-center gap-1 text-xs text-slate-400">
+                      <Clock className="w-3 h-3 text-slate-500" />
+                      {formatRelativeTime(ticket.updatedAt)}
+                    </span>
                   </td>
                   <td className="px-3 py-3">
                     <ChevronRight className="w-4 h-4 text-slate-700" />

@@ -74,6 +74,7 @@ func (s *Server) setupRoutes(webFS fs.FS) {
 			r.Put("/{id}", s.updateTicket)
 			r.Post("/{id}/move", s.moveTicket)
 			r.Delete("/{id}", s.deleteTicket)
+			r.Get("/{id}/history", s.getTicketHistory)
 			r.Post("/{id}/subtasks", s.addSubtask)
 		})
 
@@ -355,6 +356,24 @@ func (s *Server) deleteTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) getTicketHistory(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	t, err := s.store.GetTicket(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if t == nil {
+		writeError(w, http.StatusNotFound, "ticket not found")
+		return
+	}
+	events := t.History
+	if events == nil {
+		events = []models.TicketEvent{}
+	}
+	writeJSON(w, http.StatusOK, events)
 }
 
 func (s *Server) addSubtask(w http.ResponseWriter, r *http.Request) {
