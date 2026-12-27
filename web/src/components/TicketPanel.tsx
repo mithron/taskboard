@@ -1,7 +1,31 @@
-import { useState } from "react";
-import { X, Trash2, CheckCircle2, Circle, Pencil, Eye } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  X,
+  Trash2,
+  CheckCircle2,
+  Circle,
+  Pencil,
+  Eye,
+  Clock,
+  History,
+  ArrowRightLeft,
+  PlusCircle,
+  RotateCcw,
+} from "lucide-react";
 import Markdown from "react-markdown";
-import { api, type Ticket, type Project, type Team, type Subtask } from "../api/client";
+import {
+  api,
+  type Ticket,
+  type TicketEvent,
+  type Project,
+  type Team,
+  type Subtask,
+} from "../api/client";
+import {
+  formatRelativeTime,
+  formatShortTimestamp,
+  formatTimestamp,
+} from "../utils/time";
 
 const STATUSES = ["todo", "in_progress", "done"];
 const PRIORITIES = ["urgent", "high", "medium", "low"];
@@ -11,6 +35,191 @@ const STATUS_LABELS: Record<string, string> = {
   in_progress: "In Progress",
   done: "Done",
 };
+
+const STATUS_BADGE_STYLES: Record<string, string> = {
+  todo: "bg-slate-500/20 text-slate-300",
+  in_progress: "bg-blue-500/20 text-blue-400",
+  done: "bg-green-500/20 text-green-400",
+};
+
+const PRIORITY_BADGE_STYLES: Record<string, string> = {
+  urgent: "bg-red-500/20 text-red-400",
+  high: "bg-orange-500/20 text-orange-400",
+  medium: "bg-yellow-500/20 text-yellow-400",
+  low: "bg-green-500/20 text-green-400",
+};
+
+const FIELD_LABELS: Record<string, string> = {
+  title: "title",
+  description: "description",
+  priority: "priority",
+  dueDate: "due date",
+  team: "team",
+  labels: "labels",
+  blockedBy: "dependencies",
+};
+
+function StatusChip({ status }: { status: string }) {
+  return (
+    <span
+      className={`inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium ${
+        STATUS_BADGE_STYLES[status] || "bg-slate-700 text-slate-300"
+      }`}
+    >
+      {STATUS_LABELS[status] || status}
+    </span>
+  );
+}
+
+function PriorityChip({ priority }: { priority: string }) {
+  return (
+    <span
+      className={`inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium capitalize ${
+        PRIORITY_BADGE_STYLES[priority] || "bg-slate-700 text-slate-300"
+      }`}
+    >
+      {priority}
+    </span>
+  );
+}
+
+function EventIcon({ eventType }: { eventType: string }) {
+  switch (eventType) {
+    case "created":
+      return (
+        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-400 ring-4 ring-slate-900">
+          <PlusCircle className="w-3 h-3" />
+        </span>
+      );
+    case "moved":
+      return (
+        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-500/15 text-blue-400 ring-4 ring-slate-900">
+          <ArrowRightLeft className="w-3 h-3" />
+        </span>
+      );
+    case "subtask_added":
+      return (
+        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-slate-700/70 text-slate-300 ring-4 ring-slate-900">
+          <Circle className="w-3 h-3" />
+        </span>
+      );
+    case "subtask_completed":
+      return (
+        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-green-500/15 text-green-400 ring-4 ring-slate-900">
+          <CheckCircle2 className="w-3 h-3" />
+        </span>
+      );
+    case "subtask_reopened":
+      return (
+        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-yellow-500/15 text-yellow-400 ring-4 ring-slate-900">
+          <RotateCcw className="w-3 h-3" />
+        </span>
+      );
+    case "subtask_deleted":
+      return (
+        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-red-500/15 text-red-400 ring-4 ring-slate-900">
+          <Trash2 className="w-3 h-3" />
+        </span>
+      );
+    default:
+      return (
+        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-slate-700/80 text-slate-300 ring-4 ring-slate-900">
+          <Pencil className="w-2.5 h-2.5" />
+        </span>
+      );
+  }
+}
+
+function EventDescription({ event }: { event: TicketEvent }) {
+  if (event.eventType === "created") {
+    return (
+      <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300">
+        Created in <StatusChip status={event.newValue || "todo"} />
+      </span>
+    );
+  }
+
+  if (event.eventType === "moved") {
+    return (
+      <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300">
+        Moved from <StatusChip status={event.oldValue || ""} />
+        <span className="text-slate-600">→</span>
+        <StatusChip status={event.newValue || ""} />
+      </span>
+    );
+  }
+
+  if (event.eventType === "subtask_added") {
+    return (
+      <span className="text-xs text-slate-300">
+        Added subtask <span className="text-slate-100 font-medium">{event.newValue}</span>
+      </span>
+    );
+  }
+
+  if (event.eventType === "subtask_completed") {
+    return (
+      <span className="text-xs text-slate-300">
+        Completed subtask <span className="text-slate-100 font-medium">{event.newValue}</span>
+      </span>
+    );
+  }
+
+  if (event.eventType === "subtask_reopened") {
+    return (
+      <span className="text-xs text-slate-300">
+        Reopened subtask <span className="text-slate-100 font-medium">{event.newValue}</span>
+      </span>
+    );
+  }
+
+  if (event.eventType === "subtask_deleted") {
+    return (
+      <span className="text-xs text-slate-300">
+        Removed subtask <span className="text-slate-400 line-through">{event.oldValue}</span>
+      </span>
+    );
+  }
+
+  if (event.field === "priority") {
+    return (
+      <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300">
+        Changed priority from <PriorityChip priority={event.oldValue || ""} />
+        <span className="text-slate-600">→</span>
+        <PriorityChip priority={event.newValue || ""} />
+      </span>
+    );
+  }
+
+  if (event.field === "description") {
+    return <span className="text-xs text-slate-300">Updated description</span>;
+  }
+
+  const label = FIELD_LABELS[event.field || ""] || event.field || "ticket";
+  if (!event.oldValue && event.newValue) {
+    return (
+      <span className="text-xs text-slate-300">
+        Set {label} to <span className="text-slate-100 font-medium">{event.newValue}</span>
+      </span>
+    );
+  }
+  if (event.oldValue && !event.newValue) {
+    return (
+      <span className="text-xs text-slate-300">
+        Cleared {label}{" "}
+        <span className="text-slate-500">({event.oldValue})</span>
+      </span>
+    );
+  }
+  return (
+    <span className="text-xs text-slate-300">
+      Changed {label} from{" "}
+      <span className="text-slate-400">{event.oldValue}</span>{" "}
+      <span className="text-slate-600">→</span>{" "}
+      <span className="text-slate-100 font-medium">{event.newValue}</span>
+    </span>
+  );
+}
 
 export default function TicketPanel({
   ticket,
@@ -24,32 +233,69 @@ export default function TicketPanel({
   projects: Project[];
   teams: Team[];
   onClose: () => void;
-  onUpdate: (id: string, data: Partial<Ticket>) => void;
+  onUpdate: (id: string, data: Partial<Ticket>) => Promise<void> | void;
   onDelete: (id: string) => void;
 }) {
+  const [currentTicket, setCurrentTicket] = useState<Ticket>(ticket);
   const [title, setTitle] = useState(ticket.title);
   const [description, setDescription] = useState(ticket.description);
   const [status, setStatus] = useState(ticket.status);
   const [priority, setPriority] = useState(ticket.priority);
-  const [dueDate, setDueDate] = useState(ticket.dueDate || "");
+  const [dueDate, setDueDate] = useState(
+    ticket.dueDate ? ticket.dueDate.slice(0, 10) : ""
+  );
   const [teamId, setTeamId] = useState(ticket.teamId || "");
   const [subtasks, setSubtasks] = useState<Subtask[]>(ticket.subtasks || []);
+  const [history, setHistory] = useState<TicketEvent[]>(ticket.history || []);
+  const [historyLoading, setHistoryLoading] = useState(!ticket.history);
   const [newSubtask, setNewSubtask] = useState("");
   const [dirty, setDirty] = useState(false);
-  const [descMode, setDescMode] = useState<"preview" | "write">(description ? "preview" : "write");
+  const [descMode, setDescMode] = useState<"preview" | "write">(
+    description ? "preview" : "write"
+  );
+
+  const refreshTicket = useCallback(async () => {
+    try {
+      const fresh = await api.tickets.get(ticket.id);
+      setCurrentTicket(fresh);
+      setSubtasks(fresh.subtasks || []);
+      setHistory(fresh.history || []);
+    } catch {
+      // Keep existing state on transient error
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [ticket.id]);
+
+  useEffect(() => {
+    setCurrentTicket(ticket);
+  }, [ticket]);
+
+  useEffect(() => {
+    setHistoryLoading(true);
+    refreshTicket();
+  }, [refreshTicket]);
 
   const markDirty = () => setDirty(true);
 
-  const handleSave = () => {
-    onUpdate(ticket.id, {
+  const handleSave = async () => {
+    const payload: Partial<Ticket> = {
       title,
       description,
       status,
       priority,
-      dueDate: dueDate || undefined,
-      teamId: teamId || undefined,
-    });
+    };
+    const origDue = currentTicket.dueDate ? currentTicket.dueDate.slice(0, 10) : "";
+    if (dueDate !== origDue) {
+      payload.dueDate = dueDate;
+    }
+    const origTeam = currentTicket.teamId || "";
+    if (teamId !== origTeam) {
+      payload.teamId = teamId;
+    }
+    await onUpdate(ticket.id, payload);
     setDirty(false);
+    await refreshTicket();
   };
 
   const handleAddSubtask = async (e: React.FormEvent) => {
@@ -58,16 +304,19 @@ export default function TicketPanel({
     const sub = await api.tickets.addSubtask(ticket.id, newSubtask);
     setSubtasks((prev) => [...prev, sub]);
     setNewSubtask("");
+    await refreshTicket();
   };
 
   const handleToggleSubtask = async (id: string) => {
     const updated = await api.subtasks.toggle(id);
     setSubtasks((prev) => prev.map((s) => (s.id === id ? updated : s)));
+    await refreshTicket();
   };
 
   const handleDeleteSubtask = async (id: string) => {
     await api.subtasks.delete(id);
     setSubtasks((prev) => prev.filter((s) => s.id !== id));
+    await refreshTicket();
   };
 
   return (
@@ -76,7 +325,7 @@ export default function TicketPanel({
       <div className="relative w-full max-w-xl bg-slate-900 border-l border-slate-700 overflow-y-auto">
         <div className="sticky top-0 z-10 bg-slate-900 border-b border-slate-800 px-6 py-4 flex items-center justify-between">
           <span className="text-xs font-mono text-slate-500">
-            {ticket.projectPrefix}-{ticket.number}
+            {currentTicket.projectPrefix}-{currentTicket.number}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -237,7 +486,34 @@ export default function TicketPanel({
                 Project
               </label>
               <div className="text-sm text-slate-400 px-3 py-2">
-                {projects.find((p) => p.id === ticket.projectId)?.name || "—"}
+                {projects.find((p) => p.id === currentTicket.projectId)?.name || "—"}
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-lg bg-slate-800/40 border border-slate-800 px-3.5 py-2.5 grid grid-cols-2 gap-3">
+            <div title={formatTimestamp(currentTicket.createdAt)}>
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 uppercase tracking-wider mb-0.5">
+                <Clock className="w-3 h-3" />
+                Created
+              </div>
+              <div className="text-xs text-slate-200">
+                {formatShortTimestamp(currentTicket.createdAt)}
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {formatRelativeTime(currentTicket.createdAt)}
+              </div>
+            </div>
+            <div title={formatTimestamp(currentTicket.updatedAt)}>
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 uppercase tracking-wider mb-0.5">
+                <Clock className="w-3 h-3" />
+                Last Updated
+              </div>
+              <div className="text-xs text-slate-200">
+                {formatShortTimestamp(currentTicket.updatedAt)}
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {formatRelativeTime(currentTicket.updatedAt)}
               </div>
             </div>
           </div>
@@ -303,6 +579,47 @@ export default function TicketPanel({
                 Add
               </button>
             </form>
+          </div>
+
+          <div className="border-t border-slate-800 pt-5">
+            <div className="flex items-center gap-2 mb-4">
+              <History className="w-3.5 h-3.5 text-slate-500" />
+              <h4 className="text-xs font-medium text-slate-500 uppercase tracking-wider">
+                Activity
+              </h4>
+              <span className="text-[11px] font-medium text-slate-400 bg-slate-800 px-1.5 py-0.5 rounded-full">
+                {history.length}
+              </span>
+            </div>
+
+            {historyLoading ? (
+              <p className="text-xs text-slate-600">Loading activity…</p>
+            ) : history.length === 0 ? (
+              <p className="text-xs text-slate-600">No activity recorded yet.</p>
+            ) : (
+              <ol className="relative space-y-4">
+                {history.map((ev, idx) => (
+                  <li key={ev.id} className="relative flex gap-3">
+                    {idx < history.length - 1 && (
+                      <span className="absolute left-[9px] top-6 bottom-[-1rem] w-px bg-slate-800" />
+                    )}
+                    <div className="relative z-10 shrink-0 mt-0.5">
+                      <EventIcon eventType={ev.eventType} />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <EventDescription event={ev} />
+                      <div
+                        className="mt-0.5 text-[11px] text-slate-500"
+                        title={formatTimestamp(ev.createdAt)}
+                      >
+                        {formatShortTimestamp(ev.createdAt)} ·{" "}
+                        {formatRelativeTime(ev.createdAt)}
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )}
           </div>
         </div>
       </div>

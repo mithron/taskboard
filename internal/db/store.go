@@ -4,6 +4,8 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -20,6 +22,7 @@ func NewStore(database *sql.DB) *Store {
 
 func (s *Store) ClearData() error {
 	tables := []string{
+		"ticket_history",
 		"ticket_dependencies",
 		"ticket_labels",
 		"subtasks",
@@ -292,6 +295,7 @@ func (s *Store) GetTicket(id string) (*models.Ticket, error) {
 	t.Labels, _ = s.getTicketLabels(t.ID)
 	t.Subtasks, _ = s.getTicketSubtasks(t.ID)
 	t.BlockedBy, _ = s.getTicketBlockedBy(t.ID)
+	t.History, _ = s.GetTicketHistory(t.ID)
 
 	return &t, nil
 }
@@ -353,6 +357,8 @@ func (s *Store) CreateTicket(req models.CreateTicketRequest) (*models.Ticket, er
 		}
 	}
 
+	s.recordTicketEvent(t.ID, "created", "status", "", t.Status, t.CreatedAt)
+
 	return s.GetTicket(t.ID)
 }
 
@@ -361,6 +367,18 @@ func (s *Store) UpdateTicket(id string, req models.UpdateTicketRequest) (*models
 	if err != nil || t == nil {
 		return nil, err
 	}
+
+	oldTitle := t.Title
+	oldDesc := t.Description
+	oldStatus := t.Status
+	oldPriority := t.Priority
+	oldDueDate := formatDatePtr(t.DueDate)
+	oldTeamID := derefString(t.TeamID)
+	oldLabelIDs := make([]string, len(t.Labels))
+	for i, l := range t.Labels {
+		oldLabelIDs[i] = l.ID
+	}
+	oldBlockedBy := append([]string(nil), t.BlockedBy...)
 
 	if req.Title != nil {
 		t.Title = *req.Title
@@ -378,15 +396,24 @@ func (s *Store) UpdateTicket(id string, req models.UpdateTicketRequest) (*models
 		t.Position = *req.Position
 	}
 	if req.TeamID != nil {
-		t.TeamID = req.TeamID
-	}
-	if req.DueDate != nil {
-		parsed, err := time.Parse("2006-01-02", *req.DueDate)
-		if err == nil {
-			t.DueDate = &parsed
+		if *req.TeamID == "" {
+			t.TeamID = nil
+		} else {
+			t.TeamID = req.TeamID
 		}
 	}
-	t.UpdatedAt = time.Now()
+	if req.DueDate != nil {
+		if *req.DueDate == "" {
+			t.DueDate = nil
+		} else {
+			parsed, err := time.Parse("2006-01-02", *req.DueDate)
+			if err == nil {
+				t.DueDate = &parsed
+			}
+		}
+	}
+	now := time.Now()
+	t.UpdatedAt = now
 
 	_, err = s.db.Exec(
 		`UPDATE tickets SET team_id=?, title=?, description=?, status=?, priority=?, due_date=?, position=?, updated_at=? WHERE id=?`,
@@ -410,10 +437,44 @@ func (s *Store) UpdateTicket(id string, req models.UpdateTicketRequest) (*models
 		}
 	}
 
+	if oldStatus != t.Status {
+		s.recordTicketEvent(id, "moved", "status", oldStatus, t.Status, now)
+	}
+	if oldPriority != t.Priority {
+		s.recordTicketEvent(id, "updated", "priority", oldPriority, t.Priority, now)
+	}
+	if oldTitle != t.Title {
+		s.recordTicketEvent(id, "updated", "title", oldTitle, t.Title, now)
+	}
+	if oldDesc != t.Description {
+		s.recordTicketEvent(id, "updated", "description", "", "", now)
+	}
+	newDueDate := formatDatePtr(t.DueDate)
+	if oldDueDate != newDueDate {
+		s.recordTicketEvent(id, "updated", "dueDate", oldDueDate, newDueDate, now)
+	}
+	newTeamID := derefString(t.TeamID)
+	if oldTeamID != newTeamID {
+		s.recordTicketEvent(id, "updated", "team", s.resolveTeamName(oldTeamID), s.resolveTeamName(newTeamID), now)
+	}
+	if req.Labels != nil && !stringSetsEqual(oldLabelIDs, req.Labels) {
+		s.recordTicketEvent(id, "updated", "labels", s.resolveLabelNames(oldLabelIDs), s.resolveLabelNames(req.Labels), now)
+	}
+	if req.BlockedBy != nil && !stringSetsEqual(oldBlockedBy, req.BlockedBy) {
+		oldSorted := sortedUniqueStrings(oldBlockedBy)
+		newSorted := sortedUniqueStrings(req.BlockedBy)
+		s.recordTicketEvent(id, "updated", "blockedBy", strings.Join(oldSorted, ", "), strings.Join(newSorted, ", "), now)
+	}
+
 	return s.GetTicket(id)
 }
 
 func (s *Store) MoveTicket(id string, req models.MoveTicketRequest) (*models.Ticket, error) {
+	old, err := s.GetTicket(id)
+	if err != nil || old == nil {
+		return nil, err
+	}
+
 	now := time.Now()
 	position := float64(0)
 	if req.Position != nil {
@@ -424,11 +485,16 @@ func (s *Store) MoveTicket(id string, req models.MoveTicketRequest) (*models.Tic
 		position = maxPos
 	}
 
-	_, err := s.db.Exec("UPDATE tickets SET status=?, position=?, updated_at=? WHERE id=?",
+	_, err = s.db.Exec("UPDATE tickets SET status=?, position=?, updated_at=? WHERE id=?",
 		req.Status, position, now, id)
 	if err != nil {
 		return nil, err
 	}
+
+	if old.Status != req.Status {
+		s.recordTicketEvent(id, "moved", "status", old.Status, req.Status, now)
+	}
+
 	return s.GetTicket(id)
 }
 
@@ -522,7 +588,13 @@ func (s *Store) AddSubtask(ticketID string, req models.CreateSubtaskRequest) (*m
 	}
 	_, err := s.db.Exec("INSERT INTO subtasks (id, ticket_id, title, completed, position) VALUES (?, ?, ?, ?, ?)",
 		st.ID, st.TicketID, st.Title, st.Completed, st.Position)
-	return &st, err
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	s.db.Exec("UPDATE tickets SET updated_at = ? WHERE id = ?", now, ticketID)
+	s.recordTicketEvent(ticketID, "subtask_added", "subtask", "", st.Title, now)
+	return &st, nil
 }
 
 func (s *Store) ToggleSubtask(id string) (*models.Subtask, error) {
@@ -533,12 +605,147 @@ func (s *Store) ToggleSubtask(id string) (*models.Subtask, error) {
 	var st models.Subtask
 	err = s.db.QueryRow("SELECT id, ticket_id, title, completed, position FROM subtasks WHERE id = ?", id).
 		Scan(&st.ID, &st.TicketID, &st.Title, &st.Completed, &st.Position)
-	return &st, err
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	s.db.Exec("UPDATE tickets SET updated_at = ? WHERE id = ?", now, st.TicketID)
+	eventType := "subtask_reopened"
+	if st.Completed {
+		eventType = "subtask_completed"
+	}
+	s.recordTicketEvent(st.TicketID, eventType, "subtask", "", st.Title, now)
+	return &st, nil
 }
 
 func (s *Store) DeleteSubtask(id string) error {
-	_, err := s.db.Exec("DELETE FROM subtasks WHERE id = ?", id)
+	var ticketID, title string
+	err := s.db.QueryRow("SELECT ticket_id, title FROM subtasks WHERE id = ?", id).Scan(&ticketID, &title)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	existed := err == nil
+
+	if _, err := s.db.Exec("DELETE FROM subtasks WHERE id = ?", id); err != nil {
+		return err
+	}
+	if existed {
+		now := time.Now()
+		s.db.Exec("UPDATE tickets SET updated_at = ? WHERE id = ?", now, ticketID)
+		s.recordTicketEvent(ticketID, "subtask_deleted", "subtask", title, "", now)
+	}
+	return nil
+}
+
+func (s *Store) recordTicketEvent(ticketID, eventType, field, oldVal, newVal string, at time.Time) error {
+	_, err := s.db.Exec(
+		`INSERT INTO ticket_history (id, ticket_id, event_type, field, old_value, new_value, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		newID(), ticketID, eventType, field, oldVal, newVal, at,
+	)
 	return err
+}
+
+func (s *Store) GetTicketHistory(ticketID string) ([]models.TicketEvent, error) {
+	rows, err := s.db.Query(
+		`SELECT id, ticket_id, event_type, field, old_value, new_value, created_at
+		FROM ticket_history WHERE ticket_id = ? ORDER BY created_at DESC, id DESC`,
+		ticketID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var events []models.TicketEvent
+	for rows.Next() {
+		var ev models.TicketEvent
+		if err := rows.Scan(&ev.ID, &ev.TicketID, &ev.EventType, &ev.Field, &ev.OldValue, &ev.NewValue, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		events = append(events, ev)
+	}
+	return events, rows.Err()
+}
+
+func (s *Store) resolveTeamName(id string) string {
+	if id == "" {
+		return ""
+	}
+	t, err := s.GetTeam(id)
+	if err != nil || t == nil {
+		return id
+	}
+	return t.Name
+}
+
+func (s *Store) resolveLabelNames(ids []string) string {
+	unique := sortedUniqueStrings(ids)
+	if len(unique) == 0 {
+		return ""
+	}
+	all, err := s.ListLabels()
+	if err != nil {
+		return strings.Join(unique, ", ")
+	}
+	byID := make(map[string]string, len(all))
+	for _, l := range all {
+		byID[l.ID] = l.Name
+	}
+	names := make([]string, len(unique))
+	for i, id := range unique {
+		if name, ok := byID[id]; ok {
+			names[i] = name
+		} else {
+			names[i] = id
+		}
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}
+
+func formatDatePtr(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.Format("2006-01-02")
+}
+
+func derefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func sortedUniqueStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, v := range in {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func stringSetsEqual(a, b []string) bool {
+	sa := sortedUniqueStrings(a)
+	sb := sortedUniqueStrings(b)
+	if len(sa) != len(sb) {
+		return false
+	}
+	for i := range sa {
+		if sa[i] != sb[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) getTicketLabels(ticketID string) ([]models.Label, error) {

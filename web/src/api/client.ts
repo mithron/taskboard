@@ -31,6 +31,16 @@ export interface Subtask {
   position: number;
 }
 
+export interface TicketEvent {
+  id: string;
+  ticketId: string;
+  eventType: string;
+  field?: string;
+  oldValue?: string;
+  newValue?: string;
+  createdAt: string;
+}
+
 export interface Ticket {
   id: string;
   projectId: string;
@@ -48,6 +58,7 @@ export interface Ticket {
   labels: Label[];
   subtasks: Subtask[];
   blockedBy: string[];
+  history?: TicketEvent[];
 }
 
 export interface BoardColumn {
@@ -133,6 +144,7 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ title }),
       }),
+    history: (id: string) => request<TicketEvent[]>(`/api/tickets/${id}/history`),
   },
 
   subtasks: {

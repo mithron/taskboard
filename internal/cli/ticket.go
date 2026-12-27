@@ -123,6 +123,57 @@ func ticketCommands() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(listCmd, createCmd, moveCmd, deleteCmd)
+	historyCmd := &cobra.Command{
+		Use:   "history [id]",
+		Short: "Show change history and timestamps for a ticket",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			store, err := openStore()
+			if err != nil {
+				return err
+			}
+			t, err := store.GetTicket(args[0])
+			if err != nil {
+				return err
+			}
+			if t == nil {
+				return fmt.Errorf("ticket not found")
+			}
+			fmt.Printf("[%s] %s\n", t.DisplayKey(), t.Title)
+			fmt.Printf("Created: %s\n", t.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+			fmt.Printf("Updated: %s\n", t.UpdatedAt.Local().Format("2006-01-02 15:04:05"))
+			if len(t.History) == 0 {
+				fmt.Println("No history recorded.")
+				return nil
+			}
+			fmt.Println("\nHistory:")
+			for _, ev := range t.History {
+				ts := ev.CreatedAt.Local().Format("2006-01-02 15:04:05")
+				switch ev.EventType {
+				case "created":
+					fmt.Printf("  %s  created (%s)\n", ts, ev.NewValue)
+				case "moved":
+					fmt.Printf("  %s  moved: %s -> %s\n", ts, ev.OldValue, ev.NewValue)
+				case "subtask_added":
+					fmt.Printf("  %s  subtask added: %s\n", ts, ev.NewValue)
+				case "subtask_completed":
+					fmt.Printf("  %s  subtask completed: %s\n", ts, ev.NewValue)
+				case "subtask_reopened":
+					fmt.Printf("  %s  subtask reopened: %s\n", ts, ev.NewValue)
+				case "subtask_deleted":
+					fmt.Printf("  %s  subtask deleted: %s\n", ts, ev.OldValue)
+				default:
+					if ev.Field == "description" {
+						fmt.Printf("  %s  updated description\n", ts)
+					} else {
+						fmt.Printf("  %s  updated %s: %q -> %q\n", ts, ev.Field, ev.OldValue, ev.NewValue)
+					}
+				}
+			}
+			return nil
+		},
+	}
+
+	cmd.AddCommand(listCmd, createCmd, moveCmd, deleteCmd, historyCmd)
 	return cmd
 }

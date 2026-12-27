@@ -257,6 +257,27 @@ func (s *MCPServer) callTool(name string, args json.RawMessage) (any, error) {
 		}
 		return t, err
 
+	case "get_ticket_history":
+		var a struct {
+			ID string `json:"id"`
+		}
+		json.Unmarshal(args, &a)
+		t, err := s.store.GetTicket(a.ID)
+		if err != nil {
+			return nil, err
+		}
+		if t == nil {
+			return nil, fmt.Errorf("ticket not found")
+		}
+		events, err := s.store.GetTicketHistory(a.ID)
+		if err != nil {
+			return nil, err
+		}
+		if events == nil {
+			events = []models.TicketEvent{}
+		}
+		return events, nil
+
 	case "create_ticket":
 		var a models.CreateTicketRequest
 		json.Unmarshal(args, &a)
@@ -474,7 +495,16 @@ func (s *MCPServer) toolDefinitions() []toolDef {
 		},
 		{
 			Name:        "get_ticket",
-			Description: "Get detailed ticket information including subtasks, labels, and dependencies",
+			Description: "Get detailed ticket information including timestamps, subtasks, labels, dependencies, and change history",
+			InputSchema: jsonSchema{
+				Type:       "object",
+				Properties: map[string]schemaProp{"id": {Type: "string", Description: "Ticket ID"}},
+				Required:   []string{"id"},
+			},
+		},
+		{
+			Name:        "get_ticket_history",
+			Description: "Get chronological change and move history for a ticket (newest first)",
 			InputSchema: jsonSchema{
 				Type:       "object",
 				Properties: map[string]schemaProp{"id": {Type: "string", Description: "Ticket ID"}},

@@ -36,10 +36,21 @@ type Ticket struct {
 	UpdatedAt   time.Time  `json:"updatedAt"`
 
 	// Populated fields (not stored directly)
-	ProjectPrefix string    `json:"projectPrefix,omitempty"`
-	Labels        []Label   `json:"labels,omitempty"`
-	Subtasks      []Subtask `json:"subtasks,omitempty"`
-	BlockedBy     []string  `json:"blockedBy,omitempty"`
+	ProjectPrefix string        `json:"projectPrefix,omitempty"`
+	Labels        []Label       `json:"labels,omitempty"`
+	Subtasks      []Subtask     `json:"subtasks,omitempty"`
+	BlockedBy     []string      `json:"blockedBy,omitempty"`
+	History       []TicketEvent `json:"history,omitempty"`
+}
+
+type TicketEvent struct {
+	ID        string    `json:"id"`
+	TicketID  string    `json:"ticketId"`
+	EventType string    `json:"eventType"`
+	Field     string    `json:"field,omitempty"`
+	OldValue  string    `json:"oldValue,omitempty"`
+	NewValue  string    `json:"newValue,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 // DisplayKey returns the human-readable ticket key like "AUTH-1"
