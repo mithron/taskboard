@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   X,
   Trash2,
@@ -26,6 +26,7 @@ import {
   formatShortTimestamp,
   formatTimestamp,
 } from "../utils/time";
+import { useNow } from "../utils/useNow";
 
 const STATUSES = ["todo", "in_progress", "done"];
 const PRIORITIES = ["urgent", "high", "medium", "low"];
@@ -133,7 +134,7 @@ function EventIcon({ eventType }: { eventType: string }) {
 function EventDescription({ event }: { event: TicketEvent }) {
   if (event.eventType === "created") {
     return (
-      <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300">
+      <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300 break-words">
         Created in <StatusChip status={event.newValue || "todo"} />
       </span>
     );
@@ -141,7 +142,7 @@ function EventDescription({ event }: { event: TicketEvent }) {
 
   if (event.eventType === "moved") {
     return (
-      <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300">
+      <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300 break-words">
         Moved from <StatusChip status={event.oldValue || ""} />
         <span className="text-slate-600">→</span>
         <StatusChip status={event.newValue || ""} />
@@ -151,7 +152,7 @@ function EventDescription({ event }: { event: TicketEvent }) {
 
   if (event.eventType === "subtask_added") {
     return (
-      <span className="text-xs text-slate-300">
+      <span className="text-xs text-slate-300 break-words">
         Added subtask <span className="text-slate-100 font-medium">{event.newValue}</span>
       </span>
     );
@@ -159,7 +160,7 @@ function EventDescription({ event }: { event: TicketEvent }) {
 
   if (event.eventType === "subtask_completed") {
     return (
-      <span className="text-xs text-slate-300">
+      <span className="text-xs text-slate-300 break-words">
         Completed subtask <span className="text-slate-100 font-medium">{event.newValue}</span>
       </span>
     );
@@ -167,7 +168,7 @@ function EventDescription({ event }: { event: TicketEvent }) {
 
   if (event.eventType === "subtask_reopened") {
     return (
-      <span className="text-xs text-slate-300">
+      <span className="text-xs text-slate-300 break-words">
         Reopened subtask <span className="text-slate-100 font-medium">{event.newValue}</span>
       </span>
     );
@@ -175,7 +176,7 @@ function EventDescription({ event }: { event: TicketEvent }) {
 
   if (event.eventType === "subtask_deleted") {
     return (
-      <span className="text-xs text-slate-300">
+      <span className="text-xs text-slate-300 break-words">
         Removed subtask <span className="text-slate-400 line-through">{event.oldValue}</span>
       </span>
     );
@@ -183,7 +184,7 @@ function EventDescription({ event }: { event: TicketEvent }) {
 
   if (event.field === "priority") {
     return (
-      <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300">
+      <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300 break-words">
         Changed priority from <PriorityChip priority={event.oldValue || ""} />
         <span className="text-slate-600">→</span>
         <PriorityChip priority={event.newValue || ""} />
@@ -198,21 +199,21 @@ function EventDescription({ event }: { event: TicketEvent }) {
   const label = FIELD_LABELS[event.field || ""] || event.field || "ticket";
   if (!event.oldValue && event.newValue) {
     return (
-      <span className="text-xs text-slate-300">
+      <span className="text-xs text-slate-300 break-words">
         Set {label} to <span className="text-slate-100 font-medium">{event.newValue}</span>
       </span>
     );
   }
   if (event.oldValue && !event.newValue) {
     return (
-      <span className="text-xs text-slate-300">
+      <span className="text-xs text-slate-300 break-words">
         Cleared {label}{" "}
         <span className="text-slate-500">({event.oldValue})</span>
       </span>
     );
   }
   return (
-    <span className="text-xs text-slate-300">
+    <span className="text-xs text-slate-300 break-words">
       Changed {label} from{" "}
       <span className="text-slate-400">{event.oldValue}</span>{" "}
       <span className="text-slate-600">→</span>{" "}
@@ -228,17 +229,19 @@ export default function TicketPanel({
   onClose,
   onUpdate,
   onDelete,
+  onChanged,
 }: {
   ticket: Ticket;
   projects: Project[];
   teams: Team[];
   onClose: () => void;
-  onUpdate: (id: string, data: Partial<Ticket>) => Promise<void> | void;
-  onDelete: (id: string) => void;
+  onUpdate: (id: string, data: Partial<Ticket>) => Promise<Ticket>;
+  onDelete: (id: string) => Promise<void> | void;
+  onChanged?: () => void;
 }) {
   const [currentTicket, setCurrentTicket] = useState<Ticket>(ticket);
   const [title, setTitle] = useState(ticket.title);
-  const [description, setDescription] = useState(ticket.description);
+  const [description, setDescription] = useState(ticket.description || "");
   const [status, setStatus] = useState(ticket.status);
   const [priority, setPriority] = useState(ticket.priority);
   const [dueDate, setDueDate] = useState(
@@ -248,75 +251,188 @@ export default function TicketPanel({
   const [subtasks, setSubtasks] = useState<Subtask[]>(ticket.subtasks || []);
   const [history, setHistory] = useState<TicketEvent[]>(ticket.history || []);
   const [historyLoading, setHistoryLoading] = useState(!ticket.history);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [subtaskBusy, setSubtaskBusy] = useState(false);
   const [newSubtask, setNewSubtask] = useState("");
-  const [dirty, setDirty] = useState(false);
   const [descMode, setDescMode] = useState<"preview" | "write">(
-    description ? "preview" : "write"
+    ticket.description ? "preview" : "write"
   );
+  const now = useNow();
+
+  const origDue = currentTicket.dueDate ? currentTicket.dueDate.slice(0, 10) : "";
+  const origTeam = currentTicket.teamId || "";
+  const isDirty =
+    title !== currentTicket.title ||
+    description !== (currentTicket.description || "") ||
+    status !== currentTicket.status ||
+    priority !== currentTicket.priority ||
+    dueDate !== origDue ||
+    teamId !== origTeam;
+
+  const isDirtyRef = useRef(isDirty);
+  useEffect(() => {
+    isDirtyRef.current = isDirty;
+  }, [isDirty]);
+
+  const applyFreshTicket = useCallback((fresh: Ticket, syncForm: boolean) => {
+    setCurrentTicket(fresh);
+    setSubtasks(fresh.subtasks || []);
+    setHistory(fresh.history || []);
+    if (syncForm) {
+      setTitle(fresh.title);
+      setDescription(fresh.description || "");
+      setStatus(fresh.status);
+      setPriority(fresh.priority);
+      setDueDate(fresh.dueDate ? fresh.dueDate.slice(0, 10) : "");
+      setTeamId(fresh.teamId || "");
+      setDescMode(fresh.description ? "preview" : "write");
+    }
+  }, []);
 
   const refreshTicket = useCallback(async () => {
     try {
       const fresh = await api.tickets.get(ticket.id);
-      setCurrentTicket(fresh);
-      setSubtasks(fresh.subtasks || []);
-      setHistory(fresh.history || []);
-    } catch {
-      // Keep existing state on transient error
+      applyFreshTicket(fresh, !isDirtyRef.current);
+      setHistoryError(null);
+    } catch (err) {
+      setHistoryError(
+        err instanceof Error ? err.message : "Failed to load activity history."
+      );
     } finally {
       setHistoryLoading(false);
     }
-  }, [ticket.id]);
+  }, [ticket.id, applyFreshTicket]);
 
   useEffect(() => {
-    setCurrentTicket(ticket);
-  }, [ticket]);
+    let cancelled = false;
+    api.tickets
+      .get(ticket.id)
+      .then((fresh) => {
+        if (cancelled) return;
+        applyFreshTicket(fresh, !isDirtyRef.current);
+        setHistoryError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setHistoryError(
+          err instanceof Error ? err.message : "Failed to load activity history."
+        );
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setHistoryLoading(false);
+        }
+      });
 
-  useEffect(() => {
-    setHistoryLoading(true);
-    refreshTicket();
-  }, [refreshTicket]);
-
-  const markDirty = () => setDirty(true);
+    return () => {
+      cancelled = true;
+    };
+  }, [ticket.id, applyFreshTicket]);
 
   const handleSave = async () => {
-    const payload: Partial<Ticket> = {
-      title,
-      description,
-      status,
-      priority,
-    };
-    const origDue = currentTicket.dueDate ? currentTicket.dueDate.slice(0, 10) : "";
-    if (dueDate !== origDue) {
-      payload.dueDate = dueDate;
+    if (saving) return;
+    if (!title.trim()) {
+      setActionError("Title cannot be empty.");
+      return;
     }
-    const origTeam = currentTicket.teamId || "";
-    if (teamId !== origTeam) {
-      payload.teamId = teamId;
+
+    const payload: Partial<Ticket> = {};
+    if (title !== currentTicket.title) payload.title = title;
+    if (description !== (currentTicket.description || "")) payload.description = description;
+    if (status !== currentTicket.status) payload.status = status;
+    if (priority !== currentTicket.priority) payload.priority = priority;
+    if (dueDate !== origDue) payload.dueDate = dueDate;
+    if (teamId !== origTeam) payload.teamId = teamId;
+
+    setSaving(true);
+    setActionError(null);
+    try {
+      const updated = await onUpdate(ticket.id, payload);
+      setCurrentTicket(updated);
+      setSubtasks(updated.subtasks || []);
+      setHistory(updated.history || []);
+      setHistoryError(null);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to save changes."
+      );
+    } finally {
+      setSaving(false);
     }
-    await onUpdate(ticket.id, payload);
-    setDirty(false);
-    await refreshTicket();
+  };
+
+  const handleDelete = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    setActionError(null);
+    try {
+      await onDelete(ticket.id);
+      onClose();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to delete ticket."
+      );
+      setDeleting(false);
+    }
   };
 
   const handleAddSubtask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newSubtask.trim()) return;
-    const sub = await api.tickets.addSubtask(ticket.id, newSubtask);
-    setSubtasks((prev) => [...prev, sub]);
-    setNewSubtask("");
-    await refreshTicket();
+    if (subtaskBusy || !newSubtask.trim()) return;
+    setSubtaskBusy(true);
+    setActionError(null);
+    try {
+      const sub = await api.tickets.addSubtask(ticket.id, newSubtask.trim());
+      setSubtasks((prev) => [...prev, sub]);
+      setNewSubtask("");
+      await refreshTicket();
+      onChanged?.();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to add subtask."
+      );
+    } finally {
+      setSubtaskBusy(false);
+    }
   };
 
   const handleToggleSubtask = async (id: string) => {
-    const updated = await api.subtasks.toggle(id);
-    setSubtasks((prev) => prev.map((s) => (s.id === id ? updated : s)));
-    await refreshTicket();
+    if (subtaskBusy) return;
+    setSubtaskBusy(true);
+    setActionError(null);
+    try {
+      const updated = await api.subtasks.toggle(id);
+      setSubtasks((prev) => prev.map((s) => (s.id === id ? updated : s)));
+      await refreshTicket();
+      onChanged?.();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to toggle subtask."
+      );
+    } finally {
+      setSubtaskBusy(false);
+    }
   };
 
   const handleDeleteSubtask = async (id: string) => {
-    await api.subtasks.delete(id);
-    setSubtasks((prev) => prev.filter((s) => s.id !== id));
-    await refreshTicket();
+    if (subtaskBusy) return;
+    setSubtaskBusy(true);
+    setActionError(null);
+    try {
+      await api.subtasks.delete(id);
+      setSubtasks((prev) => prev.filter((s) => s.id !== id));
+      await refreshTicket();
+      onChanged?.();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to delete subtask."
+      );
+    } finally {
+      setSubtaskBusy(false);
+    }
   };
 
   return (
@@ -329,11 +445,9 @@ export default function TicketPanel({
           </span>
           <div className="flex items-center gap-2">
             <button
-              onClick={() => {
-                onDelete(ticket.id);
-                onClose();
-              }}
-              className="text-slate-500 hover:text-red-400 transition-colors"
+              onClick={handleDelete}
+              disabled={deleting}
+              className="text-slate-500 hover:text-red-400 disabled:opacity-50 transition-colors"
             >
               <Trash2 className="w-4 h-4" />
             </button>
@@ -347,12 +461,15 @@ export default function TicketPanel({
         </div>
 
         <div className="p-6 space-y-6">
+          {actionError && (
+            <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+              {actionError}
+            </div>
+          )}
+
           <input
             value={title}
-            onChange={(e) => {
-              setTitle(e.target.value);
-              markDirty();
-            }}
+            onChange={(e) => setTitle(e.target.value)}
             className="w-full bg-transparent text-lg font-semibold text-white focus:outline-none"
           />
 
@@ -386,10 +503,7 @@ export default function TicketPanel({
             {descMode === "write" ? (
               <textarea
                 value={description}
-                onChange={(e) => {
-                  setDescription(e.target.value);
-                  markDirty();
-                }}
+                onChange={(e) => setDescription(e.target.value)}
                 rows={8}
                 placeholder="Add a description (supports markdown)…"
                 className="w-full bg-slate-800/50 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-300 placeholder-slate-600 focus:outline-none focus:ring-1 focus:ring-blue-500 resize-y font-mono min-h-[10.5rem]"
@@ -415,10 +529,7 @@ export default function TicketPanel({
               </label>
               <select
                 value={status}
-                onChange={(e) => {
-                  setStatus(e.target.value);
-                  markDirty();
-                }}
+                onChange={(e) => setStatus(e.target.value)}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
               >
                 {STATUSES.map((s) => (
@@ -434,10 +545,7 @@ export default function TicketPanel({
               </label>
               <select
                 value={priority}
-                onChange={(e) => {
-                  setPriority(e.target.value);
-                  markDirty();
-                }}
+                onChange={(e) => setPriority(e.target.value)}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-1 focus:ring-blue-500 capitalize"
               >
                 {PRIORITIES.map((p) => (
@@ -454,10 +562,7 @@ export default function TicketPanel({
               <input
                 type="date"
                 value={dueDate}
-                onChange={(e) => {
-                  setDueDate(e.target.value);
-                  markDirty();
-                }}
+                onChange={(e) => setDueDate(e.target.value)}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
             </div>
@@ -467,10 +572,7 @@ export default function TicketPanel({
               </label>
               <select
                 value={teamId}
-                onChange={(e) => {
-                  setTeamId(e.target.value);
-                  markDirty();
-                }}
+                onChange={(e) => setTeamId(e.target.value)}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
               >
                 <option value="">None</option>
@@ -498,10 +600,10 @@ export default function TicketPanel({
                 Created
               </div>
               <div className="text-xs text-slate-200">
-                {formatShortTimestamp(currentTicket.createdAt)}
+                {formatShortTimestamp(currentTicket.createdAt, now)}
               </div>
               <div className="text-[11px] text-slate-500">
-                {formatRelativeTime(currentTicket.createdAt)}
+                {formatRelativeTime(currentTicket.createdAt, now)}
               </div>
             </div>
             <div title={formatTimestamp(currentTicket.updatedAt)}>
@@ -510,20 +612,21 @@ export default function TicketPanel({
                 Last Updated
               </div>
               <div className="text-xs text-slate-200">
-                {formatShortTimestamp(currentTicket.updatedAt)}
+                {formatShortTimestamp(currentTicket.updatedAt, now)}
               </div>
               <div className="text-[11px] text-slate-500">
-                {formatRelativeTime(currentTicket.updatedAt)}
+                {formatRelativeTime(currentTicket.updatedAt, now)}
               </div>
             </div>
           </div>
 
-          {dirty && (
+          {isDirty && (
             <button
               onClick={handleSave}
-              className="w-full px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors"
+              disabled={saving}
+              className="w-full px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg transition-colors"
             >
-              Save Changes
+              {saving ? "Saving…" : "Save Changes"}
             </button>
           )}
 
@@ -594,6 +697,8 @@ export default function TicketPanel({
 
             {historyLoading ? (
               <p className="text-xs text-slate-600">Loading activity…</p>
+            ) : historyError ? (
+              <p className="text-xs text-red-400">{historyError}</p>
             ) : history.length === 0 ? (
               <p className="text-xs text-slate-600">No activity recorded yet.</p>
             ) : (
@@ -612,8 +717,8 @@ export default function TicketPanel({
                         className="mt-0.5 text-[11px] text-slate-500"
                         title={formatTimestamp(ev.createdAt)}
                       >
-                        {formatShortTimestamp(ev.createdAt)} ·{" "}
-                        {formatRelativeTime(ev.createdAt)}
+                        {formatShortTimestamp(ev.createdAt, now)} ·{" "}
+                        {formatRelativeTime(ev.createdAt, now)}
                       </div>
                     </div>
                   </li>

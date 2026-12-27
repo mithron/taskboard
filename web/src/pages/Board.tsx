@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   DndContext,
   DragOverlay,
@@ -29,10 +29,12 @@ import { api, type Ticket, type Project, type Team, type BoardColumn } from "../
 import TicketPanel from "../components/TicketPanel";
 import CreateTicketModal from "../components/CreateTicketModal";
 import {
+  formatDateOnly,
   formatRelativeTime,
   formatTimestamp,
   isTimestampModified,
 } from "../utils/time";
+import { useNow } from "../utils/useNow";
 
 const STATUSES = ["todo", "in_progress", "done"];
 const STATUS_LABELS: Record<string, string> = {
@@ -89,12 +91,14 @@ function TicketCard({
   ticket,
   projects,
   teams,
+  now,
   isDragging,
   onClick,
 }: {
   ticket: Ticket;
   projects: Project[];
   teams: Team[];
+  now: number;
   isDragging?: boolean;
   onClick?: () => void;
 }) {
@@ -146,7 +150,7 @@ function TicketCard({
       {ticket.dueDate && (
         <div className="flex items-center gap-1.5 text-xs text-slate-500">
           <Calendar className="w-3 h-3" />
-          {new Date(ticket.dueDate).toLocaleDateString()}
+          {formatDateOnly(ticket.dueDate)}
         </div>
       )}
       <SubtaskProgress subtasks={ticket.subtasks} />
@@ -157,8 +161,8 @@ function TicketCard({
         <Clock className="w-3 h-3 shrink-0" />
         <span>
           {isTimestampModified(ticket.createdAt, ticket.updatedAt)
-            ? `Updated ${formatRelativeTime(ticket.updatedAt)}`
-            : `Created ${formatRelativeTime(ticket.createdAt)}`}
+            ? `Updated ${formatRelativeTime(ticket.updatedAt, now)}`
+            : `Created ${formatRelativeTime(ticket.createdAt, now)}`}
         </span>
       </div>
     </div>
@@ -169,11 +173,13 @@ function DraggableTicket({
   ticket,
   projects,
   teams,
+  now,
   onClick,
 }: {
   ticket: Ticket;
   projects: Project[];
   teams: Team[];
+  now: number;
   onClick: () => void;
 }) {
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
@@ -188,7 +194,7 @@ function DraggableTicket({
       {...attributes}
       className={`cursor-grab active:cursor-grabbing ${isDragging ? "opacity-30" : ""}`}
     >
-      <TicketCard ticket={ticket} projects={projects} teams={teams} onClick={onClick} />
+      <TicketCard ticket={ticket} projects={projects} teams={teams} now={now} onClick={onClick} />
     </div>
   );
 }
@@ -198,6 +204,7 @@ function Column({
   tickets,
   projects,
   teams,
+  now,
   onTicketClick,
   onAddTicket,
 }: {
@@ -205,6 +212,7 @@ function Column({
   tickets: Ticket[];
   projects: Project[];
   teams: Team[];
+  now: number;
   onTicketClick: (ticket: Ticket) => void;
   onAddTicket: (status: string) => void;
 }) {
@@ -237,6 +245,7 @@ function Column({
             ticket={ticket}
             projects={projects}
             teams={teams}
+            now={now}
             onClick={() => onTicketClick(ticket)}
           />
         ))}
@@ -259,6 +268,8 @@ export default function Board() {
   const [selectedTicket, setSelectedTicket] = useState<Ticket | null>(null);
   const [createForStatus, setCreateForStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const dragOriginStatusRef = useRef<string | null>(null);
+  const now = useNow();
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } })
@@ -306,6 +317,7 @@ export default function Board() {
 
   const handleDragStart = (event: DragStartEvent) => {
     const ticket = findTicketById(event.active.id);
+    dragOriginStatusRef.current = findColumnByTicketId(event.active.id) ?? null;
     setActiveTicket(ticket ?? null);
   };
 
@@ -337,20 +349,34 @@ export default function Board() {
 
   const handleDragEnd = async (event: DragEndEvent) => {
     const { active, over } = event;
+    const originStatus = dragOriginStatusRef.current;
+    dragOriginStatusRef.current = null;
     setActiveTicket(null);
 
-    if (!over) return;
+    if (!over) {
+      await loadBoard();
+      return;
+    }
 
     const targetStatus = STATUSES.includes(over.id as string)
       ? (over.id as string)
       : findColumnByTicketId(over.id);
 
-    if (!targetStatus) return;
+    if (!targetStatus) {
+      await loadBoard();
+      return;
+    }
+
+    if (originStatus && targetStatus === originStatus) {
+      return;
+    }
 
     try {
       await api.tickets.move(active.id as string, targetStatus);
+    } catch (err) {
+      console.error("Failed to move ticket:", err);
     } finally {
-      loadBoard();
+      await loadBoard();
     }
   };
 
@@ -358,15 +384,17 @@ export default function Board() {
     setSelectedTicket(ticket);
   };
 
-  const handleUpdate = async (id: string, data: Partial<Ticket>) => {
+  const handleUpdate = async (id: string, data: Partial<Ticket>): Promise<Ticket> => {
     const updated = await api.tickets.update(id, data);
     setSelectedTicket(updated);
-    loadBoard();
+    await loadBoard();
+    return updated;
   };
 
   const handleDelete = async (id: string) => {
     await api.tickets.delete(id);
-    loadBoard();
+    setSelectedTicket(null);
+    await loadBoard();
   };
 
   const handleCreate = async (data: Partial<Ticket>) => {
@@ -414,6 +442,7 @@ export default function Board() {
                   tickets={getColumnTickets(status)}
                   projects={projects}
                   teams={teams}
+                  now={now}
                   onTicketClick={handleTicketClick}
                   onAddTicket={setCreateForStatus}
                 />
@@ -422,7 +451,7 @@ export default function Board() {
             <DragOverlay>
               {activeTicket ? (
                 <div className="w-80">
-                  <TicketCard ticket={activeTicket} projects={projects} teams={teams} isDragging />
+                  <TicketCard ticket={activeTicket} projects={projects} teams={teams} now={now} isDragging />
                 </div>
               ) : null}
             </DragOverlay>
@@ -442,15 +471,14 @@ export default function Board() {
 
       {selectedTicket && (
         <TicketPanel
+          key={selectedTicket.id}
           ticket={selectedTicket}
           projects={projects}
           teams={teams}
-          onClose={() => {
-            setSelectedTicket(null);
-            loadBoard();
-          }}
+          onClose={() => setSelectedTicket(null)}
           onUpdate={handleUpdate}
           onDelete={handleDelete}
+          onChanged={loadBoard}
         />
       )}
     </div>

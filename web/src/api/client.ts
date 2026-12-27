@@ -47,7 +47,7 @@ export interface Ticket {
   teamId?: string;
   number: number;
   title: string;
-  description: string;
+  description?: string;
   status: string;
   priority: string;
   dueDate?: string;
@@ -55,9 +55,9 @@ export interface Ticket {
   createdAt: string;
   updatedAt: string;
   projectPrefix: string;
-  labels: Label[];
-  subtasks: Subtask[];
-  blockedBy: string[];
+  labels?: Label[];
+  subtasks?: Subtask[];
+  blockedBy?: string[];
   history?: TicketEvent[];
 }
 

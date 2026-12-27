@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -115,6 +116,17 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, db.ErrValidation):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, db.ErrNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, err.Error())
+	}
 }
 
 func decodeJSON(r *http.Request, v any) error {
@@ -304,7 +316,7 @@ func (s *Server) createTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	t, err := s.store.CreateTicket(req)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, t)
@@ -318,7 +330,7 @@ func (s *Server) updateTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	t, err := s.store.UpdateTicket(chi.URLParam(r, "id"), req)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	if t == nil {
@@ -340,7 +352,7 @@ func (s *Server) moveTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	t, err := s.store.MoveTicket(chi.URLParam(r, "id"), req)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	if t == nil {
@@ -352,7 +364,7 @@ func (s *Server) moveTicket(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteTicket(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteTicket(chi.URLParam(r, "id")); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -360,16 +372,20 @@ func (s *Server) deleteTicket(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getTicketHistory(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	t, err := s.store.GetTicket(id)
+	exists, err := s.store.TicketExists(id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
-	if t == nil {
+	if !exists {
 		writeError(w, http.StatusNotFound, "ticket not found")
 		return
 	}
-	events := t.History
+	events, err := s.store.GetTicketHistory(id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
 	if events == nil {
 		events = []models.TicketEvent{}
 	}
@@ -388,7 +404,7 @@ func (s *Server) addSubtask(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.store.AddSubtask(chi.URLParam(r, "id"), req)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, st)
@@ -397,7 +413,7 @@ func (s *Server) addSubtask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) toggleSubtask(w http.ResponseWriter, r *http.Request) {
 	st, err := s.store.ToggleSubtask(chi.URLParam(r, "id"))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -405,7 +421,7 @@ func (s *Server) toggleSubtask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteSubtask(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteSubtask(chi.URLParam(r, "id")); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

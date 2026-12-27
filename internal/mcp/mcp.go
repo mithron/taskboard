@@ -262,11 +262,11 @@ func (s *MCPServer) callTool(name string, args json.RawMessage) (any, error) {
 			ID string `json:"id"`
 		}
 		json.Unmarshal(args, &a)
-		t, err := s.store.GetTicket(a.ID)
+		exists, err := s.store.TicketExists(a.ID)
 		if err != nil {
 			return nil, err
 		}
-		if t == nil {
+		if !exists {
 			return nil, fmt.Errorf("ticket not found")
 		}
 		events, err := s.store.GetTicketHistory(a.ID)
@@ -289,7 +289,11 @@ func (s *MCPServer) callTool(name string, args json.RawMessage) (any, error) {
 			models.UpdateTicketRequest
 		}
 		json.Unmarshal(args, &a)
-		return s.store.UpdateTicket(a.ID, a.UpdateTicketRequest)
+		t, err := s.store.UpdateTicket(a.ID, a.UpdateTicketRequest)
+		if t == nil && err == nil {
+			return nil, fmt.Errorf("ticket not found")
+		}
+		return t, err
 
 	case "move_ticket":
 		var a struct {
@@ -297,7 +301,11 @@ func (s *MCPServer) callTool(name string, args json.RawMessage) (any, error) {
 			models.MoveTicketRequest
 		}
 		json.Unmarshal(args, &a)
-		return s.store.MoveTicket(a.ID, a.MoveTicketRequest)
+		t, err := s.store.MoveTicket(a.ID, a.MoveTicketRequest)
+		if t == nil && err == nil {
+			return nil, fmt.Errorf("ticket not found")
+		}
+		return t, err
 
 	case "delete_ticket":
 		var a struct {

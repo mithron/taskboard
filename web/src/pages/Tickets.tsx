@@ -13,7 +13,8 @@ import {
 import { api, type Ticket, type Project, type Team } from "../api/client";
 import TicketPanel from "../components/TicketPanel";
 import CreateTicketModal from "../components/CreateTicketModal";
-import { formatRelativeTime, formatTimestamp } from "../utils/time";
+import { formatDateOnly, formatRelativeTime, formatTimestamp } from "../utils/time";
+import { useNow } from "../utils/useNow";
 
 const STATUSES = ["todo", "in_progress", "done"];
 const PRIORITIES = ["urgent", "high", "medium", "low"];
@@ -74,6 +75,7 @@ export default function Tickets() {
   const [filterProject, setFilterProject] = useState("");
   const [filterStatus, setFilterStatus] = useState("");
   const [filterPriority, setFilterPriority] = useState("");
+  const now = useNow();
 
   const load = useCallback(async () => {
     try {
@@ -110,15 +112,17 @@ export default function Tickets() {
     load();
   };
 
-  const handleUpdate = async (id: string, data: Partial<Ticket>) => {
+  const handleUpdate = async (id: string, data: Partial<Ticket>): Promise<Ticket> => {
     const updated = await api.tickets.update(id, data);
     setSelectedTicket(updated);
-    load();
+    await load();
+    return updated;
   };
 
   const handleDelete = async (id: string) => {
     await api.tickets.delete(id);
-    load();
+    setSelectedTicket(null);
+    await load();
   };
 
   return (
@@ -227,7 +231,7 @@ export default function Tickets() {
                     {ticket.dueDate ? (
                       <span className="inline-flex items-center gap-1 text-xs text-slate-500">
                         <Calendar className="w-3 h-3" />
-                        {new Date(ticket.dueDate).toLocaleDateString()}
+                        {formatDateOnly(ticket.dueDate)}
                       </span>
                     ) : (
                       <span className="text-xs text-slate-700">—</span>
@@ -237,7 +241,7 @@ export default function Tickets() {
                     className="px-6 py-3 text-xs text-slate-500 whitespace-nowrap"
                     title={formatTimestamp(ticket.createdAt)}
                   >
-                    {formatRelativeTime(ticket.createdAt)}
+                    {formatRelativeTime(ticket.createdAt, now)}
                   </td>
                   <td
                     className="px-6 py-3 whitespace-nowrap"
@@ -245,7 +249,7 @@ export default function Tickets() {
                   >
                     <span className="inline-flex items-center gap-1 text-xs text-slate-400">
                       <Clock className="w-3 h-3 text-slate-500" />
-                      {formatRelativeTime(ticket.updatedAt)}
+                      {formatRelativeTime(ticket.updatedAt, now)}
                     </span>
                   </td>
                   <td className="px-3 py-3">
@@ -269,15 +273,14 @@ export default function Tickets() {
 
       {selectedTicket && (
         <TicketPanel
+          key={selectedTicket.id}
           ticket={selectedTicket}
           projects={projects}
           teams={teams}
-          onClose={() => {
-            setSelectedTicket(null);
-            load();
-          }}
+          onClose={() => setSelectedTicket(null)}
           onUpdate={handleUpdate}
           onDelete={handleDelete}
+          onChanged={load}
         />
       )}
     </div>

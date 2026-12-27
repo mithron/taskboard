@@ -3,13 +3,39 @@ package db
 import (
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/oklog/ulid/v2"
 	"github.com/tcarac/taskboard/internal/models"
+)
+
+var (
+	// ErrValidation indicates an invalid request payload (maps to HTTP 400).
+	ErrValidation = errors.New("validation error")
+	// ErrNotFound indicates a referenced resource does not exist (maps to HTTP 404).
+	ErrNotFound = errors.New("not found")
+)
+
+const timestampFormat = "2006-01-02T15:04:05.000000000Z"
+
+func formatTimestamp(t time.Time) string {
+	return t.UTC().Format(timestampFormat)
+}
+
+type querier interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+var (
+	ulidMu      sync.Mutex
+	ulidEntropy = ulid.Monotonic(rand.Reader, 0)
 )
 
 type Store struct {
@@ -48,7 +74,44 @@ func (s *Store) ClearData() error {
 }
 
 func newID() string {
-	return ulid.MustNew(ulid.Timestamp(time.Now()), rand.Reader).String()
+	ulidMu.Lock()
+	defer ulidMu.Unlock()
+	id, err := ulid.New(ulid.Timestamp(time.Now().UTC()), ulidEntropy)
+	if err != nil {
+		ulidEntropy = ulid.Monotonic(rand.Reader, 0)
+		return ulid.MustNew(ulid.Timestamp(time.Now().UTC()), ulidEntropy).String()
+	}
+	return id.String()
+}
+
+func validateStatus(status string) error {
+	switch status {
+	case "todo", "in_progress", "done":
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid status %q (must be todo, in_progress, or done)", ErrValidation, status)
+	}
+}
+
+func validatePriority(priority string) error {
+	switch priority {
+	case "urgent", "high", "medium", "low":
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid priority %q (must be urgent, high, medium, or low)", ErrValidation, priority)
+	}
+}
+
+func parseDueDate(raw string) (*time.Time, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	parsed, err := time.Parse("2006-01-02", raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid dueDate %q (expected YYYY-MM-DD)", ErrValidation, raw)
+	}
+	utc := parsed.UTC()
+	return &utc, nil
 }
 
 func (s *Store) ListProjects(status string) ([]models.Project, error) {
@@ -275,9 +338,29 @@ func (s *Store) ListTickets(filter models.TicketFilter) ([]models.Ticket, error)
 	return tickets, nil
 }
 
+func (s *Store) TicketExists(id string) (bool, error) {
+	return ticketExistsQ(s.db, id)
+}
+
+func ticketExistsQ(q querier, id string) (bool, error) {
+	var exists int
+	err := q.QueryRow("SELECT 1 FROM tickets WHERE id = ?", id).Scan(&exists)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *Store) GetTicket(id string) (*models.Ticket, error) {
+	return getTicketQ(s.db, id)
+}
+
+func getTicketQ(q querier, id string) (*models.Ticket, error) {
 	var t models.Ticket
-	err := s.db.QueryRow(
+	err := q.QueryRow(
 		`SELECT t.id, t.project_id, t.team_id, t.number, t.title, t.description,
 		t.status, t.priority, t.due_date, t.position, t.created_at, t.updated_at,
 		COALESCE(p.prefix, '') as project_prefix
@@ -292,78 +375,155 @@ func (s *Store) GetTicket(id string) (*models.Ticket, error) {
 		return nil, err
 	}
 
-	t.Labels, _ = s.getTicketLabels(t.ID)
-	t.Subtasks, _ = s.getTicketSubtasks(t.ID)
-	t.BlockedBy, _ = s.getTicketBlockedBy(t.ID)
-	t.History, _ = s.GetTicketHistory(t.ID)
+	if t.Labels, err = getTicketLabelsQ(q, t.ID); err != nil {
+		return nil, err
+	}
+	if t.Subtasks, err = getTicketSubtasksQ(q, t.ID); err != nil {
+		return nil, err
+	}
+	if t.BlockedBy, err = getTicketBlockedByQ(q, t.ID); err != nil {
+		return nil, err
+	}
+	if t.History, err = getTicketHistoryQ(q, t.ID); err != nil {
+		return nil, err
+	}
 
 	return &t, nil
 }
 
 func (s *Store) CreateTicket(req models.CreateTicketRequest) (*models.Ticket, error) {
-	num, err := s.nextTicketNumber(req.ProjectID)
-	if err != nil {
-		return nil, fmt.Errorf("getting next ticket number: %w", err)
+	if strings.TrimSpace(req.Title) == "" {
+		return nil, fmt.Errorf("%w: title is required", ErrValidation)
 	}
 
 	status := req.Status
 	if status == "" {
 		status = "todo"
 	}
+	if err := validateStatus(status); err != nil {
+		return nil, err
+	}
+
 	priority := req.Priority
 	if priority == "" {
 		priority = "medium"
 	}
+	if err := validatePriority(priority); err != nil {
+		return nil, err
+	}
 
+	var dueDate *time.Time
+	if req.DueDate != nil {
+		parsed, err := parseDueDate(*req.DueDate)
+		if err != nil {
+			return nil, err
+		}
+		dueDate = parsed
+	}
+
+	var teamID *string
+	if req.TeamID != nil && *req.TeamID != "" {
+		teamID = req.TeamID
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var num int
+	if err := tx.QueryRow("SELECT COALESCE(MAX(number), 0) + 1 FROM tickets WHERE project_id = ?", req.ProjectID).Scan(&num); err != nil {
+		return nil, fmt.Errorf("getting next ticket number: %w", err)
+	}
+
+	now := time.Now().UTC()
 	t := models.Ticket{
 		ID:          newID(),
 		ProjectID:   req.ProjectID,
-		TeamID:      req.TeamID,
+		TeamID:      teamID,
 		Number:      num,
 		Title:       req.Title,
 		Description: req.Description,
 		Status:      status,
 		Priority:    priority,
+		DueDate:     dueDate,
 		Position:    float64(num) * 1000,
-		CreatedAt:   time.Now(),
-		UpdatedAt:   time.Now(),
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 
-	if req.DueDate != nil {
-		parsed, err := time.Parse("2006-01-02", *req.DueDate)
-		if err == nil {
-			t.DueDate = &parsed
-		}
+	var dueDateArg any
+	if t.DueDate != nil {
+		dueDateArg = *t.DueDate
 	}
 
-	_, err = s.db.Exec(
+	_, err = tx.Exec(
 		`INSERT INTO tickets (id, project_id, team_id, number, title, description, status, priority, due_date, position, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.ProjectID, t.TeamID, t.Number, t.Title, t.Description, t.Status, t.Priority, t.DueDate, t.Position, t.CreatedAt, t.UpdatedAt,
+		t.ID, t.ProjectID, t.TeamID, t.Number, t.Title, t.Description, t.Status, t.Priority, dueDateArg, t.Position, formatTimestamp(now), formatTimestamp(now),
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(req.Labels) > 0 {
-		for _, labelID := range req.Labels {
-			s.db.Exec("INSERT OR IGNORE INTO ticket_labels (ticket_id, label_id) VALUES (?, ?)", t.ID, labelID)
+	for _, labelID := range sortedUniqueStrings(req.Labels) {
+		if _, err := tx.Exec("INSERT INTO ticket_labels (ticket_id, label_id) VALUES (?, ?)", t.ID, labelID); err != nil {
+			return nil, fmt.Errorf("adding label %q: %w", labelID, err)
 		}
 	}
 
-	if len(req.BlockedBy) > 0 {
-		for _, blockerID := range req.BlockedBy {
-			s.db.Exec("INSERT OR IGNORE INTO ticket_dependencies (ticket_id, blocked_by_id) VALUES (?, ?)", t.ID, blockerID)
+	for _, blockerID := range sortedUniqueStrings(req.BlockedBy) {
+		if _, err := tx.Exec("INSERT INTO ticket_dependencies (ticket_id, blocked_by_id) VALUES (?, ?)", t.ID, blockerID); err != nil {
+			return nil, fmt.Errorf("adding dependency %q: %w", blockerID, err)
 		}
 	}
 
-	s.recordTicketEvent(t.ID, "created", "status", "", t.Status, t.CreatedAt)
+	if err := recordTicketEventQ(tx, t.ID, "created", "status", "", t.Status, now); err != nil {
+		return nil, err
+	}
 
-	return s.GetTicket(t.ID)
+	created, err := getTicketQ(tx, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing transaction: %w", err)
+	}
+	return created, nil
 }
 
 func (s *Store) UpdateTicket(id string, req models.UpdateTicketRequest) (*models.Ticket, error) {
-	t, err := s.GetTicket(id)
+	if req.Title != nil && strings.TrimSpace(*req.Title) == "" {
+		return nil, fmt.Errorf("%w: title cannot be empty", ErrValidation)
+	}
+	if req.Status != nil {
+		if err := validateStatus(*req.Status); err != nil {
+			return nil, err
+		}
+	}
+	if req.Priority != nil {
+		if err := validatePriority(*req.Priority); err != nil {
+			return nil, err
+		}
+	}
+	var parsedDueDate *time.Time
+	hasDueDateUpdate := req.DueDate != nil
+	if req.DueDate != nil {
+		parsed, err := parseDueDate(*req.DueDate)
+		if err != nil {
+			return nil, err
+		}
+		parsedDueDate = parsed
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	t, err := getTicketQ(tx, id)
 	if err != nil || t == nil {
 		return nil, err
 	}
@@ -372,6 +532,7 @@ func (s *Store) UpdateTicket(id string, req models.UpdateTicketRequest) (*models
 	oldDesc := t.Description
 	oldStatus := t.Status
 	oldPriority := t.Priority
+	oldPosition := t.Position
 	oldDueDate := formatDatePtr(t.DueDate)
 	oldTeamID := derefString(t.TeamID)
 	oldLabelIDs := make([]string, len(t.Labels))
@@ -399,103 +560,197 @@ func (s *Store) UpdateTicket(id string, req models.UpdateTicketRequest) (*models
 		if *req.TeamID == "" {
 			t.TeamID = nil
 		} else {
-			t.TeamID = req.TeamID
+			teamID := *req.TeamID
+			t.TeamID = &teamID
 		}
 	}
-	if req.DueDate != nil {
-		if *req.DueDate == "" {
-			t.DueDate = nil
-		} else {
-			parsed, err := time.Parse("2006-01-02", *req.DueDate)
-			if err == nil {
-				t.DueDate = &parsed
-			}
-		}
+	if hasDueDateUpdate {
+		t.DueDate = parsedDueDate
 	}
-	now := time.Now()
+
+	newDueDate := formatDatePtr(t.DueDate)
+	newTeamID := derefString(t.TeamID)
+	labelsChanged := req.Labels != nil && !stringSetsEqual(oldLabelIDs, req.Labels)
+	blockedByChanged := req.BlockedBy != nil && !stringSetsEqual(oldBlockedBy, req.BlockedBy)
+
+	anyChanged := oldTitle != t.Title ||
+		oldDesc != t.Description ||
+		oldStatus != t.Status ||
+		oldPriority != t.Priority ||
+		oldPosition != t.Position ||
+		oldDueDate != newDueDate ||
+		oldTeamID != newTeamID ||
+		labelsChanged ||
+		blockedByChanged
+
+	if !anyChanged {
+		return t, nil
+	}
+
+	now := time.Now().UTC()
 	t.UpdatedAt = now
 
-	_, err = s.db.Exec(
+	var dueDateArg any
+	if t.DueDate != nil {
+		dueDateArg = *t.DueDate
+	}
+
+	_, err = tx.Exec(
 		`UPDATE tickets SET team_id=?, title=?, description=?, status=?, priority=?, due_date=?, position=?, updated_at=? WHERE id=?`,
-		t.TeamID, t.Title, t.Description, t.Status, t.Priority, t.DueDate, t.Position, t.UpdatedAt, t.ID,
+		t.TeamID, t.Title, t.Description, t.Status, t.Priority, dueDateArg, t.Position, formatTimestamp(now), t.ID,
 	)
 	if err != nil {
 		return nil, err
 	}
 
 	if req.Labels != nil {
-		s.db.Exec("DELETE FROM ticket_labels WHERE ticket_id = ?", id)
-		for _, labelID := range req.Labels {
-			s.db.Exec("INSERT OR IGNORE INTO ticket_labels (ticket_id, label_id) VALUES (?, ?)", id, labelID)
+		if _, err := tx.Exec("DELETE FROM ticket_labels WHERE ticket_id = ?", id); err != nil {
+			return nil, err
+		}
+		for _, labelID := range sortedUniqueStrings(req.Labels) {
+			if _, err := tx.Exec("INSERT INTO ticket_labels (ticket_id, label_id) VALUES (?, ?)", id, labelID); err != nil {
+				return nil, fmt.Errorf("adding label %q: %w", labelID, err)
+			}
 		}
 	}
 
 	if req.BlockedBy != nil {
-		s.db.Exec("DELETE FROM ticket_dependencies WHERE ticket_id = ?", id)
-		for _, blockerID := range req.BlockedBy {
-			s.db.Exec("INSERT OR IGNORE INTO ticket_dependencies (ticket_id, blocked_by_id) VALUES (?, ?)", id, blockerID)
+		if _, err := tx.Exec("DELETE FROM ticket_dependencies WHERE ticket_id = ?", id); err != nil {
+			return nil, err
+		}
+		for _, blockerID := range sortedUniqueStrings(req.BlockedBy) {
+			if _, err := tx.Exec("INSERT INTO ticket_dependencies (ticket_id, blocked_by_id) VALUES (?, ?)", id, blockerID); err != nil {
+				return nil, fmt.Errorf("adding dependency %q: %w", blockerID, err)
+			}
 		}
 	}
 
 	if oldStatus != t.Status {
-		s.recordTicketEvent(id, "moved", "status", oldStatus, t.Status, now)
+		if err := recordTicketEventQ(tx, id, "moved", "status", oldStatus, t.Status, now); err != nil {
+			return nil, err
+		}
 	}
 	if oldPriority != t.Priority {
-		s.recordTicketEvent(id, "updated", "priority", oldPriority, t.Priority, now)
+		if err := recordTicketEventQ(tx, id, "updated", "priority", oldPriority, t.Priority, now); err != nil {
+			return nil, err
+		}
 	}
 	if oldTitle != t.Title {
-		s.recordTicketEvent(id, "updated", "title", oldTitle, t.Title, now)
+		if err := recordTicketEventQ(tx, id, "updated", "title", oldTitle, t.Title, now); err != nil {
+			return nil, err
+		}
 	}
 	if oldDesc != t.Description {
-		s.recordTicketEvent(id, "updated", "description", "", "", now)
+		if err := recordTicketEventQ(tx, id, "updated", "description", "", "", now); err != nil {
+			return nil, err
+		}
 	}
-	newDueDate := formatDatePtr(t.DueDate)
 	if oldDueDate != newDueDate {
-		s.recordTicketEvent(id, "updated", "dueDate", oldDueDate, newDueDate, now)
+		if err := recordTicketEventQ(tx, id, "updated", "dueDate", oldDueDate, newDueDate, now); err != nil {
+			return nil, err
+		}
 	}
-	newTeamID := derefString(t.TeamID)
 	if oldTeamID != newTeamID {
-		s.recordTicketEvent(id, "updated", "team", s.resolveTeamName(oldTeamID), s.resolveTeamName(newTeamID), now)
+		oldTeamName, err := resolveTeamNameQ(tx, oldTeamID)
+		if err != nil {
+			return nil, err
+		}
+		newTeamName, err := resolveTeamNameQ(tx, newTeamID)
+		if err != nil {
+			return nil, err
+		}
+		if err := recordTicketEventQ(tx, id, "updated", "team", oldTeamName, newTeamName, now); err != nil {
+			return nil, err
+		}
 	}
-	if req.Labels != nil && !stringSetsEqual(oldLabelIDs, req.Labels) {
-		s.recordTicketEvent(id, "updated", "labels", s.resolveLabelNames(oldLabelIDs), s.resolveLabelNames(req.Labels), now)
+	if labelsChanged {
+		oldLabelNames, err := resolveLabelNamesQ(tx, oldLabelIDs)
+		if err != nil {
+			return nil, err
+		}
+		newLabelNames, err := resolveLabelNamesQ(tx, req.Labels)
+		if err != nil {
+			return nil, err
+		}
+		if err := recordTicketEventQ(tx, id, "updated", "labels", oldLabelNames, newLabelNames, now); err != nil {
+			return nil, err
+		}
 	}
-	if req.BlockedBy != nil && !stringSetsEqual(oldBlockedBy, req.BlockedBy) {
-		oldSorted := sortedUniqueStrings(oldBlockedBy)
-		newSorted := sortedUniqueStrings(req.BlockedBy)
-		s.recordTicketEvent(id, "updated", "blockedBy", strings.Join(oldSorted, ", "), strings.Join(newSorted, ", "), now)
+	if blockedByChanged {
+		oldKeys, err := resolveTicketKeysQ(tx, oldBlockedBy)
+		if err != nil {
+			return nil, err
+		}
+		newKeys, err := resolveTicketKeysQ(tx, req.BlockedBy)
+		if err != nil {
+			return nil, err
+		}
+		if err := recordTicketEventQ(tx, id, "updated", "blockedBy", oldKeys, newKeys, now); err != nil {
+			return nil, err
+		}
 	}
 
-	return s.GetTicket(id)
+	updated, err := getTicketQ(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing transaction: %w", err)
+	}
+	return updated, nil
 }
 
 func (s *Store) MoveTicket(id string, req models.MoveTicketRequest) (*models.Ticket, error) {
-	old, err := s.GetTicket(id)
+	if err := validateStatus(req.Status); err != nil {
+		return nil, err
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	old, err := getTicketQ(tx, id)
 	if err != nil || old == nil {
 		return nil, err
 	}
 
-	now := time.Now()
+	if old.Status == req.Status && (req.Position == nil || *req.Position == old.Position) {
+		return old, nil
+	}
+
+	now := time.Now().UTC()
 	position := float64(0)
 	if req.Position != nil {
 		position = *req.Position
 	} else {
 		var maxPos float64
-		s.db.QueryRow("SELECT COALESCE(MAX(position), 0) + 1000 FROM tickets WHERE status = ?", req.Status).Scan(&maxPos)
+		if err := tx.QueryRow("SELECT COALESCE(MAX(position), 0) + 1000 FROM tickets WHERE status = ?", req.Status).Scan(&maxPos); err != nil {
+			return nil, err
+		}
 		position = maxPos
 	}
 
-	_, err = s.db.Exec("UPDATE tickets SET status=?, position=?, updated_at=? WHERE id=?",
-		req.Status, position, now, id)
-	if err != nil {
+	if _, err := tx.Exec("UPDATE tickets SET status=?, position=?, updated_at=? WHERE id=?",
+		req.Status, position, formatTimestamp(now), id); err != nil {
 		return nil, err
 	}
 
 	if old.Status != req.Status {
-		s.recordTicketEvent(id, "moved", "status", old.Status, req.Status, now)
+		if err := recordTicketEventQ(tx, id, "moved", "status", old.Status, req.Status, now); err != nil {
+			return nil, err
+		}
 	}
 
-	return s.GetTicket(id)
+	moved, err := getTicketQ(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing transaction: %w", err)
+	}
+	return moved, nil
 }
 
 func (s *Store) DeleteTicket(id string) error {
@@ -577,8 +832,28 @@ func (s *Store) DeleteLabel(id string) error {
 }
 
 func (s *Store) AddSubtask(ticketID string, req models.CreateSubtaskRequest) (*models.Subtask, error) {
+	if strings.TrimSpace(req.Title) == "" {
+		return nil, fmt.Errorf("%w: title is required", ErrValidation)
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	exists, err := ticketExistsQ(tx, ticketID)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("%w: ticket not found", ErrNotFound)
+	}
+
 	var maxPos int
-	s.db.QueryRow("SELECT COALESCE(MAX(position), -1) + 1 FROM subtasks WHERE ticket_id = ?", ticketID).Scan(&maxPos)
+	if err := tx.QueryRow("SELECT COALESCE(MAX(position), -1) + 1 FROM subtasks WHERE ticket_id = ?", ticketID).Scan(&maxPos); err != nil {
+		return nil, err
+	}
 
 	st := models.Subtask{
 		ID:       newID(),
@@ -586,70 +861,103 @@ func (s *Store) AddSubtask(ticketID string, req models.CreateSubtaskRequest) (*m
 		Title:    req.Title,
 		Position: maxPos,
 	}
-	_, err := s.db.Exec("INSERT INTO subtasks (id, ticket_id, title, completed, position) VALUES (?, ?, ?, ?, ?)",
-		st.ID, st.TicketID, st.Title, st.Completed, st.Position)
-	if err != nil {
+	if _, err := tx.Exec("INSERT INTO subtasks (id, ticket_id, title, completed, position) VALUES (?, ?, ?, ?, ?)",
+		st.ID, st.TicketID, st.Title, st.Completed, st.Position); err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	s.db.Exec("UPDATE tickets SET updated_at = ? WHERE id = ?", now, ticketID)
-	s.recordTicketEvent(ticketID, "subtask_added", "subtask", "", st.Title, now)
+
+	now := time.Now().UTC()
+	if _, err := tx.Exec("UPDATE tickets SET updated_at = ? WHERE id = ?", formatTimestamp(now), ticketID); err != nil {
+		return nil, err
+	}
+	if err := recordTicketEventQ(tx, ticketID, "subtask_added", "subtask", "", st.Title, now); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing transaction: %w", err)
+	}
 	return &st, nil
 }
 
 func (s *Store) ToggleSubtask(id string) (*models.Subtask, error) {
-	_, err := s.db.Exec("UPDATE subtasks SET completed = NOT completed WHERE id = ?", id)
+	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("beginning transaction: %w", err)
 	}
+	defer tx.Rollback()
+
 	var st models.Subtask
-	err = s.db.QueryRow("SELECT id, ticket_id, title, completed, position FROM subtasks WHERE id = ?", id).
-		Scan(&st.ID, &st.TicketID, &st.Title, &st.Completed, &st.Position)
+	err = tx.QueryRow(
+		"UPDATE subtasks SET completed = NOT completed WHERE id = ? RETURNING id, ticket_id, title, completed, position",
+		id,
+	).Scan(&st.ID, &st.TicketID, &st.Title, &st.Completed, &st.Position)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("%w: subtask not found", ErrNotFound)
+	}
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	s.db.Exec("UPDATE tickets SET updated_at = ? WHERE id = ?", now, st.TicketID)
+
+	now := time.Now().UTC()
+	if _, err := tx.Exec("UPDATE tickets SET updated_at = ? WHERE id = ?", formatTimestamp(now), st.TicketID); err != nil {
+		return nil, err
+	}
 	eventType := "subtask_reopened"
 	if st.Completed {
 		eventType = "subtask_completed"
 	}
-	s.recordTicketEvent(st.TicketID, eventType, "subtask", "", st.Title, now)
+	if err := recordTicketEventQ(tx, st.TicketID, eventType, "subtask", "", st.Title, now); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing transaction: %w", err)
+	}
 	return &st, nil
 }
 
 func (s *Store) DeleteSubtask(id string) error {
-	var ticketID, title string
-	err := s.db.QueryRow("SELECT ticket_id, title FROM subtasks WHERE id = ?", id).Scan(&ticketID, &title)
-	if err != nil && err != sql.ErrNoRows {
-		return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning transaction: %w", err)
 	}
-	existed := err == nil
+	defer tx.Rollback()
 
-	if _, err := s.db.Exec("DELETE FROM subtasks WHERE id = ?", id); err != nil {
+	var ticketID, title string
+	err = tx.QueryRow("DELETE FROM subtasks WHERE id = ? RETURNING ticket_id, title", id).Scan(&ticketID, &title)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if existed {
-		now := time.Now()
-		s.db.Exec("UPDATE tickets SET updated_at = ? WHERE id = ?", now, ticketID)
-		s.recordTicketEvent(ticketID, "subtask_deleted", "subtask", title, "", now)
+
+	now := time.Now().UTC()
+	if _, err := tx.Exec("UPDATE tickets SET updated_at = ? WHERE id = ?", formatTimestamp(now), ticketID); err != nil {
+		return err
 	}
-	return nil
+	if err := recordTicketEventQ(tx, ticketID, "subtask_deleted", "subtask", title, "", now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-func (s *Store) recordTicketEvent(ticketID, eventType, field, oldVal, newVal string, at time.Time) error {
-	_, err := s.db.Exec(
+func recordTicketEventQ(q querier, ticketID, eventType, field, oldVal, newVal string, at time.Time) error {
+	_, err := q.Exec(
 		`INSERT INTO ticket_history (id, ticket_id, event_type, field, old_value, new_value, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		newID(), ticketID, eventType, field, oldVal, newVal, at,
+		newID(), ticketID, eventType, field, oldVal, newVal, formatTimestamp(at),
 	)
 	return err
 }
 
 func (s *Store) GetTicketHistory(ticketID string) ([]models.TicketEvent, error) {
-	rows, err := s.db.Query(
-		`SELECT id, ticket_id, event_type, field, old_value, new_value, created_at
-		FROM ticket_history WHERE ticket_id = ? ORDER BY created_at DESC, id DESC`,
+	return getTicketHistoryQ(s.db, ticketID)
+}
+
+func getTicketHistoryQ(q querier, ticketID string) ([]models.TicketEvent, error) {
+	rows, err := q.Query(
+		`SELECT id, ticket_id, event_type, field, old_value, new_value, created_at, rowid
+		FROM ticket_history WHERE ticket_id = ? ORDER BY created_at DESC, rowid DESC`,
 		ticketID,
 	)
 	if err != nil {
@@ -657,40 +965,71 @@ func (s *Store) GetTicketHistory(ticketID string) ([]models.TicketEvent, error) 
 	}
 	defer rows.Close()
 
-	var events []models.TicketEvent
+	type rowWithOrder struct {
+		event models.TicketEvent
+		rowid int64
+	}
+	var collected []rowWithOrder
 	for rows.Next() {
-		var ev models.TicketEvent
-		if err := rows.Scan(&ev.ID, &ev.TicketID, &ev.EventType, &ev.Field, &ev.OldValue, &ev.NewValue, &ev.CreatedAt); err != nil {
+		var r rowWithOrder
+		if err := rows.Scan(&r.event.ID, &r.event.TicketID, &r.event.EventType, &r.event.Field, &r.event.OldValue, &r.event.NewValue, &r.event.CreatedAt, &r.rowid); err != nil {
 			return nil, err
 		}
-		events = append(events, ev)
+		collected = append(collected, r)
 	}
-	return events, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	sort.SliceStable(collected, func(i, j int) bool {
+		if !collected[i].event.CreatedAt.Equal(collected[j].event.CreatedAt) {
+			return collected[i].event.CreatedAt.After(collected[j].event.CreatedAt)
+		}
+		return collected[i].rowid > collected[j].rowid
+	})
+
+	events := make([]models.TicketEvent, len(collected))
+	for i, r := range collected {
+		events[i] = r.event
+	}
+	return events, nil
 }
 
-func (s *Store) resolveTeamName(id string) string {
+func resolveTeamNameQ(q querier, id string) (string, error) {
 	if id == "" {
-		return ""
+		return "", nil
 	}
-	t, err := s.GetTeam(id)
-	if err != nil || t == nil {
-		return id
+	var name string
+	err := q.QueryRow("SELECT name FROM teams WHERE id = ?", id).Scan(&name)
+	if err == sql.ErrNoRows {
+		return id, nil
 	}
-	return t.Name
+	if err != nil {
+		return "", err
+	}
+	return name, nil
 }
 
-func (s *Store) resolveLabelNames(ids []string) string {
+func resolveLabelNamesQ(q querier, ids []string) (string, error) {
 	unique := sortedUniqueStrings(ids)
 	if len(unique) == 0 {
-		return ""
+		return "", nil
 	}
-	all, err := s.ListLabels()
+	rows, err := q.Query("SELECT id, name FROM labels")
 	if err != nil {
-		return strings.Join(unique, ", ")
+		return "", err
 	}
-	byID := make(map[string]string, len(all))
-	for _, l := range all {
-		byID[l.ID] = l.Name
+	defer rows.Close()
+	byID := make(map[string]string)
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return "", err
+		}
+		byID[id] = name
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
 	}
 	names := make([]string, len(unique))
 	for i, id := range unique {
@@ -701,7 +1040,57 @@ func (s *Store) resolveLabelNames(ids []string) string {
 		}
 	}
 	sort.Strings(names)
-	return strings.Join(names, ", ")
+	return strings.Join(names, ", "), nil
+}
+
+func resolveTicketKeysQ(q querier, ids []string) (string, error) {
+	unique := sortedUniqueStrings(ids)
+	if len(unique) == 0 {
+		return "", nil
+	}
+	placeholders := make([]string, len(unique))
+	args := make([]any, len(unique))
+	for i, id := range unique {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	query := fmt.Sprintf(
+		`SELECT t.id, COALESCE(p.prefix, ''), t.number
+		FROM tickets t LEFT JOIN projects p ON t.project_id = p.id
+		WHERE t.id IN (%s)`,
+		strings.Join(placeholders, ","),
+	)
+	rows, err := q.Query(query, args...)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	byID := make(map[string]string, len(unique))
+	for rows.Next() {
+		var id, prefix string
+		var num int
+		if err := rows.Scan(&id, &prefix, &num); err != nil {
+			return "", err
+		}
+		if prefix != "" {
+			byID[id] = fmt.Sprintf("%s-%d", prefix, num)
+		} else {
+			byID[id] = fmt.Sprintf("%d", num)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	keys := make([]string, len(unique))
+	for i, id := range unique {
+		if key, ok := byID[id]; ok {
+			keys[i] = key
+		} else {
+			keys[i] = id
+		}
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ", "), nil
 }
 
 func formatDatePtr(t *time.Time) string {
@@ -749,7 +1138,11 @@ func stringSetsEqual(a, b []string) bool {
 }
 
 func (s *Store) getTicketLabels(ticketID string) ([]models.Label, error) {
-	rows, err := s.db.Query(
+	return getTicketLabelsQ(s.db, ticketID)
+}
+
+func getTicketLabelsQ(q querier, ticketID string) ([]models.Label, error) {
+	rows, err := q.Query(
 		"SELECT l.id, l.name, l.color FROM labels l JOIN ticket_labels tl ON l.id = tl.label_id WHERE tl.ticket_id = ?",
 		ticketID)
 	if err != nil {
@@ -769,7 +1162,11 @@ func (s *Store) getTicketLabels(ticketID string) ([]models.Label, error) {
 }
 
 func (s *Store) getTicketSubtasks(ticketID string) ([]models.Subtask, error) {
-	rows, err := s.db.Query(
+	return getTicketSubtasksQ(s.db, ticketID)
+}
+
+func getTicketSubtasksQ(q querier, ticketID string) ([]models.Subtask, error) {
+	rows, err := q.Query(
 		"SELECT id, ticket_id, title, completed, position FROM subtasks WHERE ticket_id = ? ORDER BY position",
 		ticketID)
 	if err != nil {
@@ -789,7 +1186,11 @@ func (s *Store) getTicketSubtasks(ticketID string) ([]models.Subtask, error) {
 }
 
 func (s *Store) getTicketBlockedBy(ticketID string) ([]string, error) {
-	rows, err := s.db.Query("SELECT blocked_by_id FROM ticket_dependencies WHERE ticket_id = ?", ticketID)
+	return getTicketBlockedByQ(s.db, ticketID)
+}
+
+func getTicketBlockedByQ(q querier, ticketID string) ([]string, error) {
+	rows, err := q.Query("SELECT blocked_by_id FROM ticket_dependencies WHERE ticket_id = ?", ticketID)
 	if err != nil {
 		return nil, err
 	}
